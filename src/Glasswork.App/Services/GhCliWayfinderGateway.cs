@@ -19,7 +19,7 @@ public sealed class GhCliWayfinderGateway : IWayfinderGateway
         CancellationToken cancellationToken = default)
     {
         var result = await RunAsync(
-            [
+            (string[])[
                 "issue",
                 "view",
                 identity.IssueNumber.ToString(System.Globalization.CultureInfo.InvariantCulture),
@@ -103,7 +103,7 @@ public sealed class GhCliWayfinderGateway : IWayfinderGateway
              {marker}
              """;
         var result = await RunAsync(
-            [
+            (string[])[
                 "issue",
                 "comment",
                 identity.IssueNumber.ToString(System.Globalization.CultureInfo.InvariantCulture),
