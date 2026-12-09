@@ -5,7 +5,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Text.RegularExpressions;
 using Glasswork.Core.Models;
 using Glasswork.Core.Queries;
 using Glasswork.Core.Research;
@@ -29,6 +28,7 @@ public sealed class GlassworkTools
     private readonly string _vaultRoot;
     private readonly McpLogger? _logger;
     private readonly ResourceMutationService _mutations;
+    private readonly ManagedTaskOperations _taskOperations;
     private readonly TimeProvider _timeProvider;
     private readonly ITaskQuery _taskQuery;
     private readonly IResearchChangeLogStore _researchChangeLogs;
@@ -50,6 +50,7 @@ public sealed class GlassworkTools
         _search = new TaskSearchService(_vault);
         clock ??= TimeProvider.System.GetUtcNow;
         _mutations = new ResourceMutationService(_vaultPath, _vault, clock, faults);
+        _taskOperations = new ManagedTaskOperations(_vault, _mutations);
         _timeProvider = new DelegateTimeProvider(clock);
         _taskQuery = new FreshVaultTaskQuery(_vault, _vaultRoot);
         _researchChangeLogs = new FileSystemResearchChangeLogStore(
@@ -899,15 +900,8 @@ public sealed class GlassworkTools
         using var scope = _logger?.BeginCall("get_task");
         try
         {
-            var safeId = SanitizeId(task_id);
-            if (safeId is null)
-            {
-                scope?.SetResult("not_found");
-                return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
-            }
-
             var loadSw = Stopwatch.StartNew();
-            var task = _vault.Load(safeId);
+            var task = _taskOperations.ReadTask(task_id);
             scope?.RecordPhase("load_task", loadSw.ElapsedMilliseconds);
 
             if (task is null)
@@ -916,6 +910,7 @@ public sealed class GlassworkTools
                 return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
             }
 
+            var safeId = task.Id;
             var scanSw = Stopwatch.StartNew();
             var artifactFolder = Path.Combine(_vaultPath, safeId + ".artifacts");
             var artifacts = new List<ArtifactInfo>();
@@ -1014,7 +1009,7 @@ public sealed class GlassworkTools
                 Description: task.Description,
                 Notes: task.Notes,
                 Artifacts: artifacts,
-                ResourceRevision: ResourceRevision(task.Id),
+                ResourceRevision: task.ResourceRevision!,
                 CancelledAt: task.CancelledAt?.UtcDateTime.ToString("O", CultureInfo.InvariantCulture),
                 CancellationReason: task.CancellationReason,
                 BlockedReason: task.BlockedReason,
@@ -1610,19 +1605,13 @@ public sealed class GlassworkTools
                     "mutation_id and if_revision are required."));
             }
 
-            var safeId = SanitizeId(task_id);
-            if (safeId is null)
-            {
-                scope?.SetResult("not_found");
-                return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
-            }
-
-            var task = _vault.Load(safeId);
+            var task = _taskOperations.ReadTask(task_id);
             if (task is null)
             {
                 scope?.SetResult("not_found");
                 return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
             }
+            var safeId = task.Id;
 
             if (fields.ValueKind is not JsonValueKind.Object and not JsonValueKind.Null and not JsonValueKind.Undefined)
             {
@@ -1631,6 +1620,7 @@ public sealed class GlassworkTools
             }
 
             var updatedFields = new List<string>();
+            TaskNotesUpdate? notesUpdate = null;
             var hasFields = fields.ValueKind == JsonValueKind.Object;
             var savedByTransition = false;
             var originalStatus = task.Status;
@@ -1689,11 +1679,7 @@ public sealed class GlassworkTools
             {
                 if (!TryReadNotesUpdate(notesElement, out var value, out var append, out var error))
                     return SerializeInputError(scope, error!);
-
-                var newNotes = append
-                    ? AppendNotes(task.Notes, value)
-                    : value;
-                UpdateIfChanged(task.Notes, newNotes, v => task.Notes = v, "notes", updatedFields);
+                notesUpdate = new TaskNotesUpdate(value, append);
             }
 
             if (hasFields && fields.TryGetProperty("priority", out var priorityElement))
@@ -1871,18 +1857,19 @@ public sealed class GlassworkTools
                 savedByTransition = true;
             }
 
-            var mutationFields = BuildMutationFields(task);
-            var mutation = _mutations.TransactSingleTask(
+            var update = _taskOperations.UpdateTask(
+                task,
                 mutation_id,
-                safeId,
                 if_revision,
-                JsonSerializer.SerializeToElement(mutationFields));
+                notesUpdate,
+                updatedFields);
+            var mutation = update.Mutation;
             if (mutation.Error is not null || mutation.Outcome is not ("applied" or "no_op"))
                 return SerializeMutationOutcome(mutation);
 
             return JsonSerializer.Serialize(new UpdateTaskResult(
                 TaskId: safeId,
-                UpdatedFields: OrderUpdatedFields(updatedFields),
+                UpdatedFields: update.UpdatedFields,
                 ResourceRevision: mutation.Task?.ResourceRevision));
         }
         catch
@@ -2121,55 +2108,8 @@ public sealed class GlassworkTools
         return false;
     }
 
-    private static string AppendNotes(string existing, string value)
-    {
-        var trimmed = existing.TrimEnd();
-        return trimmed.Length == 0 ? value : trimmed + "\n\n" + value;
-    }
-
-    private static Dictionary<string, object?> BuildMutationFields(GlassworkTask task)
-    {
-        var fields = new Dictionary<string, object?>
-        {
-            ["title"] = task.Title,
-            ["status"] = task.Status,
-            ["priority"] = task.Priority,
-            ["type"] = task.Type,
-            ["size"] = task.Size,
-            ["parent_task_id"] = task.Parent,
-            ["description"] = task.Description,
-            ["notes"] = task.Notes,
-            ["due_date"] = task.Due?.ToString("yyyy-MM-dd"),
-            ["scheduled"] = task.MyDay?.ToString("yyyy-MM-dd"),
-            ["ado_link"] = task.AdoLink,
-            ["ado_title"] = task.AdoTitle,
-            ["tags"] = task.Tags,
-            ["blocked_by"] = task.BlockedBy,
-            ["links"] = task.Links.Select(link => new Dictionary<string, object?>
-            {
-                ["type"] = link.Type,
-                ["value"] = link.Value,
-                ["label"] = link.Label
-            }).ToArray(),
-            ["subtasks"] = task.Subtasks.Select(subtask => new Dictionary<string, object?>
-            {
-                ["text"] = subtask.Text,
-                ["is_completed"] = subtask.IsCompleted,
-                ["status"] = subtask.Status,
-                ["notes"] = subtask.Notes,
-                ["size"] = subtask.Size,
-                ["metadata"] = subtask.Metadata
-            }).ToArray(),
-        };
-
-        if (task.IsBlocked)
-        {
-            fields["blocked_reason"] = task.BlockedReason;
-            fields["blocked_from_status"] = task.BlockedFromStatus;
-        }
-
-        return fields;
-    }
+    private static Dictionary<string, object?> BuildMutationFields(GlassworkTask task) =>
+        TaskMutationFields.Create(task);
 
     private static void UpdateIfChanged<T>(T current, T next, Action<T> assign, string fieldName, List<string> updatedFields)
     {
@@ -2182,25 +2122,6 @@ public sealed class GlassworkTools
     {
         if (!updatedFields.Contains(fieldName, StringComparer.Ordinal))
             updatedFields.Add(fieldName);
-    }
-
-    private static readonly string[] UpdatedFieldOrder =
-    [
-        "title", "status", "blocked_reason", "blocked_at", "blocked_from_status", "description", "notes",
-        "priority", "type", "size", "parent_task_id", "ado_link", "ado_title", "due_date", "scheduled"
-    ];
-
-    private static string[] OrderUpdatedFields(List<string> updatedFields)
-    {
-        return updatedFields
-            .Distinct(StringComparer.Ordinal)
-            .OrderBy(field =>
-            {
-                var index = Array.IndexOf(UpdatedFieldOrder, field);
-                return index >= 0 ? index : int.MaxValue;
-            })
-            .ThenBy(field => field, StringComparer.Ordinal)
-            .ToArray();
     }
 
     private static bool TryReadNullableString(
@@ -3194,11 +3115,7 @@ public sealed class GlassworkTools
     /// Returns null when the result is empty.
     /// </summary>
     private static string? SanitizeId(string? id)
-    {
-        if (string.IsNullOrWhiteSpace(id)) return null;
-        var sanitized = Regex.Replace(id.Trim().ToLowerInvariant(), @"[^a-z0-9\-]", "");
-        return string.IsNullOrEmpty(sanitized) ? null : sanitized;
-    }
+        => TaskIdPolicy.Sanitize(id);
 
     private sealed record AddTaskResult(
         [property: JsonPropertyName("task_id")] string TaskId,
