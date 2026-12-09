@@ -2,11 +2,24 @@
 
 [CmdletBinding()]
 param(
-    [string]$ArtifactsPath = ".artifacts\cli-package-qualification"
+    [string]$ArtifactsPath = [IO.Path]::Combine(".artifacts", "cli-package-qualification")
 )
 
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path $PSScriptRoot -Parent
+
+function Join-PathSegments {
+    param(
+        [string]$BasePath,
+        [string[]]$Segments
+    )
+
+    foreach ($segment in $Segments) {
+        $BasePath = Join-Path $BasePath $segment
+    }
+    return $BasePath
+}
+
 $artifactsRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot $ArtifactsPath))
 $artifactsBase = [IO.Path]::GetFullPath((Join-Path $repoRoot ".artifacts")).TrimEnd(
     [IO.Path]::DirectorySeparatorChar,
@@ -18,14 +31,14 @@ if (-not $artifactsRoot.StartsWith($artifactsPrefix, $comparison)) {
 }
 $packagesPath = Join-Path $artifactsRoot "packages"
 $toolsPath = Join-Path $artifactsRoot "tools"
-$skillsPath = Join-Path $artifactsRoot "skills\glasswork"
+$skillsPath = Join-PathSegments $artifactsRoot @("skills", "glasswork")
 
 if (Test-Path $artifactsRoot) {
     Remove-Item $artifactsRoot -Recurse -Force
 }
 New-Item -ItemType Directory -Force -Path $packagesPath, $toolsPath | Out-Null
 
-$projectPath = Join-Path $repoRoot "src\Glasswork.Cli\Glasswork.Cli.csproj"
+$projectPath = Join-PathSegments $repoRoot @("src", "Glasswork.Cli", "Glasswork.Cli.csproj")
 $project = [xml](Get-Content $projectPath -Raw)
 $version = $project.Project.PropertyGroup.Version
 if ([string]::IsNullOrWhiteSpace($version)) {
@@ -91,7 +104,7 @@ foreach ($guideName in $expectedGuides) {
         throw "The installed CLI manifest does not advertise '$guideName'."
     }
     $installedGuide = Invoke-InstalledCli -Arguments @("guide", $guideName)
-    $sourceGuide = Get-Content (Join-Path $repoRoot "guidance\cli\$guideName.md") -Raw
+    $sourceGuide = Get-Content (Join-PathSegments $repoRoot @("guidance", "cli", "$guideName.md")) -Raw
     if (($installedGuide -replace "\r\n?", "`n").TrimEnd() -cne
         ($sourceGuide -replace "\r\n?", "`n").TrimEnd()) {
         throw "Installed guidance '$guideName' does not match the repository-owned source."
@@ -125,7 +138,7 @@ foreach ($line in ($help -split "\r?\n")) {
 }
 $references = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 foreach ($guideName in $expectedGuides) {
-    $guideText = Get-Content (Join-Path $repoRoot "guidance\cli\$guideName.md") -Raw
+    $guideText = Get-Content (Join-PathSegments $repoRoot @("guidance", "cli", "$guideName.md")) -Raw
     foreach ($match in [regex]::Matches($guideText, 'glasswork(?:\s+[a-z][a-z0-9-]*){1,3}')) {
         $tokens = $match.Value -split '\s+'
         $command = if ($tokens[1] -in @("task", "artifact", "vault", "backlog", "my-day", "overdue")) {
@@ -188,7 +201,7 @@ foreach ($skillName in $skillNames) {
         Join-Path $skillsPath "SKILL.md"
     }
     else {
-        Join-Path (Split-Path $skillsPath -Parent) "$skillName\SKILL.md"
+        Join-PathSegments (Split-Path $skillsPath -Parent) @($skillName, "SKILL.md")
     }
     if (-not (Test-Path $installedSkill -PathType Leaf)) {
         throw "Isolated skill installation did not produce '$installedSkill'."

@@ -2,7 +2,7 @@
 
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = "Medium")]
 param(
-    [string]$Destination = (Join-Path $HOME ".agents\skills\glasswork"),
+    [string]$Destination = (Join-Path (Join-Path (Join-Path $HOME ".agents") "skills") "glasswork"),
     [switch]$Force,
     [switch]$IncludeCompatibility
 )
@@ -13,7 +13,7 @@ $targetDirectory = [IO.Path]::GetFullPath($Destination)
 $entries = [System.Collections.Generic.List[object]]::new()
 $entries.Add([pscustomobject]@{
     Name = "glasswork"
-    Source = Join-Path $repoRoot ".github\skills\glasswork\SKILL.md"
+    Source = Join-Path (Join-Path (Join-Path (Join-Path $repoRoot ".github") "skills") "glasswork") "SKILL.md"
     TargetDirectory = $targetDirectory
     Target = Join-Path $targetDirectory "SKILL.md"
 })
@@ -29,9 +29,9 @@ if ($IncludeCompatibility) {
     )) {
         $entries.Add([pscustomobject]@{
             Name = $name
-            Source = Join-Path $repoRoot "skills\$name\SKILL.md"
+            Source = Join-Path (Join-Path (Join-Path $repoRoot "skills") $name) "SKILL.md"
             TargetDirectory = Join-Path $skillsDirectory $name
-            Target = Join-Path $skillsDirectory "$name\SKILL.md"
+            Target = Join-Path (Join-Path $skillsDirectory $name) "SKILL.md"
         })
     }
 }

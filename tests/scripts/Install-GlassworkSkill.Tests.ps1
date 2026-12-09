@@ -1,6 +1,6 @@
 BeforeAll {
     $script:RepoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
-    $script:InstallScript = Join-Path $script:RepoRoot "scripts\Install-GlassworkSkill.ps1"
+    $script:InstallScript = Join-Path (Join-Path $script:RepoRoot "scripts") "Install-GlassworkSkill.ps1"
 
     function Invoke-GlassworkSkillInstaller {
         param([string[]]$Arguments)
@@ -15,7 +15,7 @@ BeforeAll {
 
 Describe "Install-GlassworkSkill" {
     BeforeEach {
-        $script:DestinationRoot = Join-Path $script:RepoRoot ".artifacts\skill-install-tests\$([guid]::NewGuid().ToString('N'))"
+        $script:DestinationRoot = Join-Path (Join-Path (Join-Path $script:RepoRoot ".artifacts") "skill-install-tests") ([guid]::NewGuid().ToString('N'))
         $script:CanonicalDestination = Join-Path $script:DestinationRoot "glasswork"
     }
 
@@ -43,10 +43,10 @@ Describe "Install-GlassworkSkill" {
             $installed = Join-Path (Join-Path $script:DestinationRoot $skillName) "SKILL.md"
             $installed | Should -Exist
             $source = if ($skillName -eq "glasswork") {
-                Join-Path $script:RepoRoot ".github\skills\glasswork\SKILL.md"
+                Join-Path (Join-Path (Join-Path (Join-Path $script:RepoRoot ".github") "skills") "glasswork") "SKILL.md"
             }
             else {
-                Join-Path $script:RepoRoot "skills\$skillName\SKILL.md"
+                Join-Path (Join-Path (Join-Path $script:RepoRoot "skills") $skillName) "SKILL.md"
             }
             (Get-Content $installed -Raw) | Should -Be (Get-Content $source -Raw)
         }
@@ -57,12 +57,12 @@ Describe "Install-GlassworkSkill" {
         $refusedUpdate.ExitCode | Should -Not -Be 0
         $refusedUpdate.Output | Should -Match "Pass -Force to update it deliberately"
 
-        Set-Content -Path (Join-Path $script:DestinationRoot "plan-my-day\SKILL.md") -Value "stale copy"
+        Set-Content -Path (Join-Path (Join-Path $script:DestinationRoot "plan-my-day") "SKILL.md") -Value "stale copy"
         $update = Invoke-GlassworkSkillInstaller -Arguments @(
             "-Destination", $script:CanonicalDestination, "-IncludeCompatibility", "-Force"
         )
         $update.ExitCode | Should -Be 0
-        (Get-Content (Join-Path $script:DestinationRoot "plan-my-day\SKILL.md") -Raw) |
-            Should -Be (Get-Content (Join-Path $script:RepoRoot "skills\plan-my-day\SKILL.md") -Raw)
+        (Get-Content (Join-Path (Join-Path $script:DestinationRoot "plan-my-day") "SKILL.md") -Raw) |
+            Should -Be (Get-Content (Join-Path (Join-Path (Join-Path $script:RepoRoot "skills") "plan-my-day") "SKILL.md") -Raw)
     }
 }
