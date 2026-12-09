@@ -54,7 +54,21 @@ The app is intentionally single-user and agentic by design: the Vault remains th
 > [!NOTE]
 > Glasswork treats agents as first-class collaborators. Agents can read task context, add Artifacts, search prior work, and plan My Day without rewriting arbitrary task files directly.
 
-The companion [`glasswork-mcp`](src/Glasswork.Mcp/README.md) server exposes typed tools over stdio:
+The companion [`glasswork-mcp`](src/Glasswork.Mcp/README.md) server exposes typed tools over stdio. The cross-platform `glasswork` .NET tool provides a bounded CLI surface for Task reads and guarded Notes updates; it uses the shared Core operation boundary and does not require the Windows app or an MCP process.
+
+Build and install the CLI package from a local feed:
+
+```powershell
+dotnet pack src\Glasswork.Cli\Glasswork.Cli.csproj -o .artifacts\packages
+dotnet tool install --tool-path .artifacts\tools --add-source .artifacts\packages glasswork-cli --version 0.1.0
+.artifacts\tools\glasswork.exe --help
+```
+
+`glasswork --help`, `glasswork --version`, `glasswork capabilities`, and `glasswork guide bootstrap` do not require a Vault. The installed CLI packages the canonical guides from [`guidance/cli/`](guidance/cli/); `glasswork guide manifest` reports the CLI version that supplies them. The MCP server exposes those same authored guides as read-only resources at `glasswork://guidance/manifest`, `glasswork://guidance/bootstrap`, and `glasswork://guidance/task-read-update`; its manifest identifies the MCP server version supplying them.
+
+The canonical thin `glasswork` skill is [`.github/skills/glasswork/SKILL.md`](.github/skills/glasswork/SKILL.md). Install or deliberately update a personal copy with `pwsh -File scripts\Install-GlassworkSkill.ps1`; existing copies are not overwritten unless `-Force` is supplied.
+
+The CLI currently reports only `task.read`, `task.notes.update`, and `vault.resolve`. It does not claim support for the larger Glasswork workflows or other MCP operations.
 
 | Tool | Purpose |
 | --- | --- |
@@ -72,13 +86,15 @@ Artifacts follow a documented write protocol so the app never renders half-writt
 ```mermaid
 flowchart LR
     Vault["Obsidian Vault<br/>wiki/todo/*.md"] --> VaultSync["Vault Sync<br/>VaultService + FileWatcherService"]
-    VaultSync --> TaskModel["Task Model<br/>Glasswork.Core"]
+    VaultSync --> TaskModel["Task Model + Managed Operations<br/>Glasswork.Core"]
     VaultSync --> Index["Index<br/>IndexService + _index.md/_today.md"]
     Index --> Presentation["Presentation<br/>WinUI 3 Pages + ViewModels"]
     Presentation --> UiState["UI State<br/>%LocalAppData%/Glasswork"]
     Presentation --> AppUpdate["App Update<br/>Release check + Self-update"]
-    Agents["AI agents / MCP clients"] --> Mcp["Glasswork.Mcp"]
-    Mcp --> Vault
+    Agents["AI agents"] --> Cli["Glasswork.Cli<br/>cross-platform .NET tool"]
+    Agents --> Mcp["Glasswork.Mcp"]
+    Cli --> TaskModel
+    Mcp --> TaskModel
 ```
 
 The domain model is documented in [`ARCHITECTURE.md`](ARCHITECTURE.md), canonical terms live in [`GLOSSARY.md`](GLOSSARY.md), and durable design decisions are tracked in [`docs/adr/`](docs/adr/).
@@ -124,10 +140,11 @@ dotnet test tests\Glasswork.Tests\Glasswork.Tests.csproj
 
 ## Releases
 
-Glasswork ships two independently versioned components:
+Glasswork ships independently versioned components:
 
 - **Glasswork.App** — WinUI 3 desktop app. Latest documented release: [`v1.4.2`](docs/releases/v1.4.2.md).
 - **Glasswork.Mcp** — MCP server packaged as the `glasswork-mcp` .NET tool. Current package version: `0.9.0`.
+- **Glasswork.Cli** — cross-platform `glasswork` .NET tool. The CLI package version is also the version of the guidance returned by that CLI.
 
 Release notes live in [`docs/releases/`](docs/releases/) and the project changelog lives in [`CHANGELOG.md`](CHANGELOG.md).
 

@@ -1,0 +1,24 @@
+using System.ComponentModel;
+using Glasswork.Core.Services;
+using ModelContextProtocol.Server;
+
+namespace Glasswork.Mcp;
+
+[McpServerResourceType]
+public sealed class AgentGuidanceResources
+{
+    [McpServerResource(UriTemplate = "glasswork://guidance/manifest", Name = "Glasswork guidance manifest", MimeType = "application/json")]
+    [Description("Version and resource names for the guidance packaged with this Glasswork MCP server.")]
+    public static string Manifest() =>
+        AgentGuideCatalog.CreateManifest("glasswork-mcp", McpBuildIdentity.Current);
+
+    [McpServerResource(UriTemplate = "glasswork://guidance/bootstrap", Name = "Glasswork agent bootstrap", MimeType = "text/markdown")]
+    [Description("Compact Glasswork agent bootstrap and transport-selection guidance.")]
+    public static string Bootstrap() =>
+        AgentGuideCatalog.Read("bootstrap")!;
+
+    [McpServerResource(UriTemplate = "glasswork://guidance/task-read-update", Name = "Read a Task and update Notes", MimeType = "text/markdown")]
+    [Description("Version-matched instructions for the supported Task-read and guarded Notes-update operations.")]
+    public static string TaskReadUpdate() =>
+        AgentGuideCatalog.Read("task-read-update")!;
+}
