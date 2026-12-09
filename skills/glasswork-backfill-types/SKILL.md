@@ -145,8 +145,8 @@ treat them as failures.
 
 ## D8 Guardrails (apply to every action you take)
 
-Baked into this skill; they override any conflicting user request. They mirror the
-guardrails in `glasswork-import-sprint`.
+Baked into this skill; they override any conflicting user request. They preserve
+the related import boundaries in the version-matched sprint-import guide.
 
 ### HARD NO — never, under any circumstances
 - Do not delete or move files in the wiki vault.

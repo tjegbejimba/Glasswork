@@ -42,7 +42,11 @@ public class GlassworkToolsTests
     [TestInitialize]
     public void Setup()
     {
-        _vaultDir = Path.Combine(Path.GetTempPath(), "glasswork-mcp-tools-tests", Guid.NewGuid().ToString("N"));
+        _vaultDir = Path.Combine(
+            FindRepositoryRoot(),
+            ".artifacts",
+            "test-vaults",
+            "glasswork-mcp-tools-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_vaultDir);
         _tools = new GlassworkTools(new VaultContext(_vaultDir));
         _vault = new VaultService(Path.Combine(_vaultDir, "wiki", "todo"));
@@ -53,6 +57,17 @@ public class GlassworkToolsTests
     {
         if (Directory.Exists(_vaultDir))
             Directory.Delete(_vaultDir, recursive: true);
+    }
+
+    private static string FindRepositoryRoot()
+    {
+        for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "Glasswork.slnx")))
+                return directory.FullName;
+        }
+
+        throw new DirectoryNotFoundException("Could not locate the Glasswork repository root.");
     }
 
     // ───────────────────────────── add_task ─────────────────────────────
@@ -1354,7 +1369,8 @@ public class GlassworkToolsTests
         var json = _tools.AddArtifact(taskId, "plan.md", "v2", mode: "overwrite");
         var doc = JsonDocument.Parse(json);
 
-        var path = doc.RootElement.GetProperty("path").GetString()!;
+        Assert.IsTrue(doc.RootElement.TryGetProperty("path", out var pathElement), doc.RootElement.GetRawText());
+        var path = pathElement.GetString()!;
         Assert.IsFalse(string.IsNullOrEmpty(path), "Overwrite must succeed and return path.");
 
         var artifactFolder = Path.Combine(TasksDir, taskId + ".artifacts");
@@ -1569,6 +1585,36 @@ public class GlassworkToolsTests
         var doc = JsonDocument.Parse(json);
 
         Assert.AreEqual("path_traversal", doc.RootElement.GetProperty("error").GetString());
+    }
+
+    [TestMethod]
+    public void CompleteTask_UsesManagedLifecycleAndKeepsTheCurrentLocation()
+    {
+        _vault.Save(new GlassworkTask
+        {
+            Id = "mcp-wrap-complete",
+            Title = "MCP wrap-up",
+            Description = "Stable Description",
+            Notes = "Earlier progress",
+            Subtasks = [new SubTask { Text = "Still unfinished", Status = "in_progress" }],
+        });
+        var observed = _vault.Load("mcp-wrap-complete")!;
+
+        var result = JsonDocument.Parse(_tools.CompleteTask(
+            observed.Id,
+            "mcp-wrap-completion",
+            observed.ResourceRevision));
+
+        Assert.AreEqual("mcp-wrap-complete.md", result.RootElement.GetProperty("path").GetString());
+        Assert.AreEqual("applied",
+            result.RootElement.GetProperty("mutation").GetProperty("outcome").GetString());
+        var updated = _vault.Load(observed.Id)!;
+        Assert.AreEqual(GlassworkTask.Statuses.Done, updated.Status);
+        Assert.AreEqual("Stable Description", updated.Description);
+        Assert.AreEqual("Earlier progress", updated.Notes);
+        Assert.AreEqual("Still unfinished", updated.Subtasks.Single().Text);
+        Assert.IsTrue(File.Exists(Path.Combine(TasksDir, "mcp-wrap-complete.md")));
+        Assert.IsFalse(File.Exists(Path.Combine(TasksDir, "done", "mcp-wrap-complete.md")));
     }
 
     [TestMethod]
@@ -1822,6 +1868,49 @@ public class GlassworkToolsTests
 
         Assert.AreEqual("New notes", _vault.Load(taskId)!.Notes);
         CollectionAssert.AreEqual(new[] { "notes" }, UpdatedFieldsFrom(updateJson));
+    }
+
+    [TestMethod]
+    public void GetTaskRevision_GuardsNotesUpdateThroughManagedBoundary()
+    {
+        var addJson = _tools.AddTask("Read then write", description: "Stable Description");
+        var taskId = JsonDocument.Parse(addJson).RootElement.GetProperty("task_id").GetString()!;
+        var task = _vault.Load(taskId)!;
+        task.Notes = "Existing Notes";
+        task.Subtasks.Add(new SubTask { Text = "Unrelated Subtask" });
+        _vault.Save(task);
+
+        using var read = JsonDocument.Parse(_tools.GetTask(taskId));
+        var revision = read.RootElement.GetProperty("resource_revision").GetString()!;
+        using var fields = JsonDocument.Parse("""{ "notes": { "value": "Appended Notes", "append": true } }""");
+
+        using var update = JsonDocument.Parse(_tools.UpdateTask(
+            taskId,
+            fields.RootElement,
+            "mcp-notes-workflow",
+            revision));
+        var updatedTask = _vault.Load(taskId)!;
+
+        Assert.AreEqual("Stable Description", updatedTask.Description);
+        Assert.AreEqual("Existing Notes\n\nAppended Notes", updatedTask.Notes);
+        Assert.AreEqual("Unrelated Subtask", updatedTask.Subtasks.Single().Text);
+        CollectionAssert.AreEqual(new[] { "notes" }, UpdatedFieldsFrom(update.RootElement.GetRawText()));
+        Assert.AreEqual(
+            updatedTask.ResourceRevision,
+            update.RootElement.GetProperty("resource_revision").GetString());
+    }
+
+    [TestMethod]
+    public void UpdateTask_InvalidNotesRetainsStructuredErrorAndDoesNotWrite()
+    {
+        var addJson = _tools.AddTask("Invalid Notes", notes: "Keep these Notes");
+        var taskId = JsonDocument.Parse(addJson).RootElement.GetProperty("task_id").GetString()!;
+        using var fields = JsonDocument.Parse("""{ "notes": 42 }""");
+
+        using var result = JsonDocument.Parse(_tools.UpdateTask(taskId, fields.RootElement));
+
+        Assert.AreEqual("invalid_notes", result.RootElement.GetProperty("error").GetString());
+        Assert.AreEqual("Keep these Notes", _vault.Load(taskId)!.Notes);
     }
 
     [TestMethod]
@@ -2759,11 +2848,55 @@ References [[{taskId}]].
         _vault.Save(task);
 
         // Act
-        var json = UpdateSubtask(task.Id, 0, """{ "status": "blocked" }""");
+        var json = UpdateSubtask(task.Id, 0, """{ "status": "blocked", "blocker": "Waiting for review" }""");
 
         // Assert
         var reloaded = _vault.Load(task.Id)!;
         Assert.AreEqual("blocked", reloaded.Subtasks[0].Status);
+        Assert.AreEqual("Waiting for review", reloaded.Subtasks[0].Metadata["blocker"]);
+    }
+
+    [TestMethod]
+    public void UpdateSubtask_StatusToBlockedRequiresBlockerReason()
+    {
+        var task = new GlassworkTask
+        {
+            Id = "test-task",
+            Title = "Task",
+            Subtasks = { new SubTask { Text = "Step", Status = "in_progress" } }
+        };
+        _vault.Save(task);
+
+        var result = JsonDocument.Parse(UpdateSubtask(task.Id, 0, """{ "status": "blocked" }"""));
+
+        Assert.AreEqual("invalid_blocker", result.RootElement.GetProperty("error").GetString());
+        Assert.AreEqual("in_progress", _vault.Load(task.Id)!.Subtasks[0].Status);
+    }
+
+    [TestMethod]
+    public void UpdateSubtask_LeavingBlockedStatusClearsBlockerMetadata()
+    {
+        var task = new GlassworkTask
+        {
+            Id = "test-task",
+            Title = "Task",
+            Subtasks =
+            {
+                new SubTask
+                {
+                    Text = "Blocked step",
+                    Status = "blocked",
+                    Metadata = new Dictionary<string, string> { ["blocker"] = "Waiting for review" },
+                }
+            }
+        };
+        _vault.Save(task);
+
+        UpdateSubtask(task.Id, 0, """{ "status": "in_progress" }""");
+
+        var reloaded = _vault.Load(task.Id)!;
+        Assert.AreEqual("in_progress", reloaded.Subtasks[0].Status);
+        Assert.IsFalse(reloaded.Subtasks[0].Metadata.ContainsKey("blocker"));
     }
 
     [TestMethod]

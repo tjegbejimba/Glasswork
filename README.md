@@ -54,7 +54,27 @@ The app is intentionally single-user and agentic by design: the Vault remains th
 > [!NOTE]
 > Glasswork treats agents as first-class collaborators. Agents can read task context, add Artifacts, search prior work, and plan My Day without rewriting arbitrary task files directly.
 
-The companion [`glasswork-mcp`](src/Glasswork.Mcp/README.md) server exposes typed tools over stdio:
+The companion [`glasswork-mcp`](src/Glasswork.Mcp/README.md) server exposes typed tools over stdio. The cross-platform `glasswork` .NET tool provides bounded Task discovery, context and reads, guarded Notes and Task/Subtask progress operations, planning evidence, and guarded My Day changes. It uses shared Core operations and does not require the Windows app or an MCP process.
+
+Build and install the CLI package from a local feed:
+
+```powershell
+dotnet pack src\Glasswork.Cli\Glasswork.Cli.csproj -o .artifacts\packages
+dotnet tool install --tool-path .artifacts\tools --add-source .artifacts\packages glasswork-cli --version 0.3.0
+.artifacts\tools\glasswork.exe --help
+```
+
+The tool targets `net10.0` and requires the .NET 10 runtime. The same package and managed operations are supported on Windows and Linux; the Windows-only Glasswork app is not required.
+
+`glasswork --help`, `glasswork --version`, `glasswork capabilities`, and guide retrieval do not require a Vault. The installed CLI packages the canonical guides from [`guidance/cli/`](guidance/cli/); `glasswork guide manifest` reports the CLI version that supplies them. The MCP server exposes those same authored guides as read-only resources at `glasswork://guidance/manifest`, `glasswork://guidance/bootstrap`, `glasswork://guidance/task-read-update`, `glasswork://guidance/task-start-resume`, `glasswork://guidance/sprint-import`, and `glasswork://guidance/plan-my-day`; its manifest identifies the MCP server version supplying them.
+
+The canonical thin `glasswork` skill is [`.github/skills/glasswork/SKILL.md`](.github/skills/glasswork/SKILL.md). Deliberately install it and all five compatibility entry points with `pwsh -File scripts\Install-GlassworkSkill.ps1 -IncludeCompatibility`; existing copies are not overwritten unless `-Force` is supplied. The compatibility entry points remain repository-owned and contain no independent workflow policy.
+
+The My Day planning guide is [`guidance/cli/plan-my-day.md`](guidance/cli/plan-my-day.md). The existing `plan-my-day` compatibility entry point in [`skills/plan-my-day/SKILL.md`](skills/plan-my-day/SKILL.md) routes to that version-matched guide. The CLI provides bounded `backlog list`, `my-day list`, `overdue list`, `task query`, and `task search` evidence operations. For an approved date-scoped pin, read the Task's Resource Revision and use `glasswork task my-day-set`; use `glasswork task my-day-toggle --in-my-day false` to clear its direct pin. These are explicit guarded operations only: the CLI does not rank or autonomously plan, and Microsoft 365 evidence remains in the host's existing tools.
+
+The CLI reports its supported discovery, context, read, Notes, Task-status, and Subtask progress operations through `glasswork capabilities --json`. Its capability manifest also lists planning evidence, guarded My Day updates, Task creation/metadata/link/reconciliation, and Notes operations supported by the installed version. Every existing-resource write requires its observed Resource Revision and a unique mutation ID; see the packaged workflow guides before using them. The CLI does not claim support for other MCP operations or lifecycle workflows.
+
+See [the CLI and workflow guide](docs/agent-cli.md) for runtime prerequisites, Vault targeting, install/update and discovery steps, MCP-only retrieval, rejection/recovery rules, and qualification evidence. Run `pwsh -NoProfile -File scripts\Invoke-CliPackageQualification.ps1` to pack and install the tool into an isolated repository-owned `.artifacts` location and verify versioned guides, command references, and skill entry points.
 
 | Tool | Purpose |
 | --- | --- |
@@ -64,6 +84,7 @@ The companion [`glasswork-mcp`](src/Glasswork.Mcp/README.md) server exposes type
 | `add_task` | Create a new Markdown-backed Task. |
 | `add_artifact` | Attach an agent-produced Markdown work-product to a Task. |
 | `set_my_day` | Direct-pin an existing Task into My Day for a date. |
+| `toggle_my_day` | Add or remove a direct My Day pin using the managed mutation boundary. |
 
 Artifacts follow a documented write protocol so the app never renders half-written files. See [`docs/agent-contract.md`](docs/agent-contract.md).
 
@@ -72,30 +93,32 @@ Artifacts follow a documented write protocol so the app never renders half-writt
 ```mermaid
 flowchart LR
     Vault["Obsidian Vault<br/>wiki/todo/*.md"] --> VaultSync["Vault Sync<br/>VaultService + FileWatcherService"]
-    VaultSync --> TaskModel["Task Model<br/>Glasswork.Core"]
+    VaultSync --> TaskModel["Task Model + Managed Operations<br/>Glasswork.Core"]
     VaultSync --> Index["Index<br/>IndexService + _index.md/_today.md"]
     Index --> Presentation["Presentation<br/>WinUI 3 Pages + ViewModels"]
     Presentation --> UiState["UI State<br/>%LocalAppData%/Glasswork"]
     Presentation --> AppUpdate["App Update<br/>Release check + Self-update"]
-    Agents["AI agents / MCP clients"] --> Mcp["Glasswork.Mcp"]
-    Mcp --> Vault
+    Agents["AI agents"] --> Cli["Glasswork.Cli<br/>cross-platform .NET tool"]
+    Agents --> Mcp["Glasswork.Mcp"]
+    Cli --> TaskModel
+    Mcp --> TaskModel
 ```
 
 The domain model is documented in [`ARCHITECTURE.md`](ARCHITECTURE.md), canonical terms live in [`GLOSSARY.md`](GLOSSARY.md), and durable design decisions are tracked in [`docs/adr/`](docs/adr/).
 
 ## Feature status
 
-| Capability | App | MCP |
-| --- | :---: | :---: |
-| Obsidian Vault task storage | Yes | Yes |
-| My Day planning | Yes | `set_my_day` |
-| Backlog board | Yes | Read via `list_tasks` |
-| Task search | UI navigation | `search_tasks` |
-| Task detail context | Yes | `get_task` / `load_context` |
-| Agent Artifacts | Read-only surface | `add_artifact` |
-| Links and Backlinks | Yes | Included in context |
-| Work Log | Yes | Planned |
-| App self-update | Yes | N/A |
+| Capability | App | MCP | CLI |
+| --- | :---: | :---: | :---: |
+| Obsidian Vault task storage | Yes | Yes | Read and guarded updates |
+| My Day planning | Yes | `get_my_day`, `set_my_day`, `toggle_my_day` | Version-matched guide; bounded reads and guarded pins |
+| Backlog board | Yes | Read via `list_tasks` | Bounded Backlog query |
+| Task search | UI navigation | `search_tasks` | `task search` |
+| Task detail context | Yes | `get_task` / `load_context` | `task read` |
+| Agent Artifacts | Read-only surface | `add_artifact` | Not supported |
+| Links and Backlinks | Yes | Included in context | Task Links only |
+| Work Log | Yes | Planned | Not supported |
+| App self-update | Yes | N/A | N/A |
 
 ## Getting started
 
@@ -124,10 +147,11 @@ dotnet test tests\Glasswork.Tests\Glasswork.Tests.csproj
 
 ## Releases
 
-Glasswork ships two independently versioned components:
+Glasswork ships independently versioned components:
 
 - **Glasswork.App** — WinUI 3 desktop app. Latest documented release: [`v1.4.2`](docs/releases/v1.4.2.md).
 - **Glasswork.Mcp** — MCP server packaged as the `glasswork-mcp` .NET tool. Current package version: `0.9.0`.
+- **Glasswork.Cli** — cross-platform `glasswork` .NET tool. The CLI package version is also the version of the guidance returned by that CLI.
 
 Release notes live in [`docs/releases/`](docs/releases/) and the project changelog lives in [`CHANGELOG.md`](CHANGELOG.md).
 

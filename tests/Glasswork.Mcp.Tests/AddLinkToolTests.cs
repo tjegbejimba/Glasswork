@@ -44,7 +44,8 @@ public class AddLinkToolTests
 
         // Assert: response shape
         var doc = JsonDocument.Parse(linkJson);
-        Assert.AreEqual(taskId, doc.RootElement.GetProperty("task_id").GetString());
+        Assert.IsTrue(doc.RootElement.TryGetProperty("task_id", out var returnedTaskId), linkJson);
+        Assert.AreEqual(taskId, returnedTaskId.GetString(), linkJson);
 
         var link = doc.RootElement.GetProperty("link");
         Assert.AreEqual("pr", link.GetProperty("type").GetString());

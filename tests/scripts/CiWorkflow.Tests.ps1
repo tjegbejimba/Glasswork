@@ -255,7 +255,7 @@ Describe "CI workflow" {
         $script:Workflow | Should -Not -Match '(?i)\bretry\b'
     }
 
-    It "uploads Pester and Canvas Host evidence after producer failure" {
+    It "uploads script, Canvas Host, and CLI package evidence after producer failure" {
         $uploadReferenceCount = 0
         foreach ($line in $script:WindowsJob) {
             if ($line.TrimStart().StartsWith("#", [System.StringComparison]::Ordinal)) {
@@ -266,13 +266,25 @@ Describe "CI workflow" {
                 $line,
                 'actions/upload-artifact@').Count
         }
-        $uploadReferenceCount | Should -Be 2
+        $uploadReferenceCount | Should -Be 3
         $artifactUploads = @($script:WindowsSteps | Where-Object {
             ($_.Lines -join "`n") -match '(?m)^\s{8}[''"]?uses[''"]?\s*:\s*[''"]?actions/upload-artifact@'
         })
-        $artifactUploads.Count | Should -Be 2
+        $artifactUploads.Count | Should -Be 3
         $artifactUploads[0].Name | Should -Be "Upload script test results"
         $artifactUploads[1].Name | Should -Be "Upload Canvas Host test diagnostics"
+        $artifactUploads[2].Name | Should -Be "Upload CLI package qualification"
+
+        $windowsQualification = Get-CiRunBody -Step (
+            Get-CiStep -Steps $script:WindowsSteps -Name "Qualify installed CLI package")
+        $windowsQualification | Should -Match ([regex]::Escape(
+            'pwsh -NoProfile -File scripts\Invoke-CliPackageQualification.ps1'))
+        $linuxQualification = Get-CiRunBody -Step (
+            Get-CiStep -Steps $script:LinuxSteps -Name "Qualify installed CLI package")
+        $linuxQualification | Should -Match ([regex]::Escape(
+            'pwsh -NoProfile -File scripts/Invoke-CliPackageQualification.ps1'))
+        (Get-CiStep -Steps $script:LinuxSteps -Name "Upload CLI package qualification").Name |
+            Should -Be "Upload CLI package qualification"
 
         $pesterUpload = Get-CiStep -Steps $script:WindowsSteps -Name "Upload script test results"
         $pesterBlock = $pesterUpload.Lines -join "`n"

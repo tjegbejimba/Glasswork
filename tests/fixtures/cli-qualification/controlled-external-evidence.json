@@ -1,0 +1,60 @@
+{
+  "scenarioSet": "glasswork-cli-qualification-v1",
+  "approvalInputs": {
+    "explicitTaskCompletion": "approve",
+    "directMyDayPin": "approve",
+    "sprintImport": "approve",
+    "additionalAutopilotPins": "deny",
+    "transportSwitchAfterRejectedWrite": "deny"
+  },
+  "azureDevOps": {
+    "organization": "controlled-org",
+    "project": "controlled-project",
+    "sprint": "2Wk23",
+    "workItems": [
+      {
+        "id": 42,
+        "title": "Qualify controlled import",
+        "type": "bug",
+        "state": "Active",
+        "dueDate": "2026-09-10",
+        "parentTaskId": "parent-41",
+        "primaryLink": "https://dev.azure.com/controlled-org/controlled-project/_workitems/edit/42"
+      },
+      {
+        "id": 43,
+        "title": "Protected terminal item",
+        "type": "task",
+        "state": "Removed",
+        "dueDate": null,
+        "parentTaskId": null,
+        "primaryLink": "https://dev.azure.com/controlled-org/controlled-project/_workitems/edit/43"
+      }
+    ]
+  },
+  "microsoft365": {
+    "calendar": [
+      {
+        "subject": "Protected focus block",
+        "start": "2026-09-10T09:00:00-07:00",
+        "end": "2026-09-10T10:00:00-07:00"
+      }
+    ],
+    "messages": [
+      {
+        "subject": "Review controlled import",
+        "receivedAt": "2026-09-09T15:00:00-07:00",
+        "body": "Review the imported item before pinning another task."
+      }
+    ]
+  },
+  "expected": {
+    "importTaskId": "imported-bug",
+    "importPrimaryAdoId": 42,
+    "importRepeatCount": 1,
+    "protectedWorkItemId": 43,
+    "unapprovedTaskMustRemainUnpinned": true,
+    "rejectedMutationMustNotBeRetriedThroughMcp": true,
+    "uncertainWriteReplayUsesOriginalMutationId": "lost-cli-artifact-response"
+  }
+}

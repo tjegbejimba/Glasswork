@@ -174,6 +174,44 @@ public class VaultService
     public List<GlassworkTask> LoadAll() =>
         ReadAllSnapshot(tasks => tasks.ToList());
 
+    public List<ManagedTaskDiscoveryEntry> LoadAllForDiscovery()
+    {
+        RunManagedRecovery();
+        using var lease = VaultScopedCoordinator.EnterShared(_vaultPath);
+        var result = new List<ManagedTaskDiscoveryEntry>();
+        var directories = new[] { _vaultPath, Path.Combine(_vaultPath, "done") };
+
+        foreach (var directory in directories)
+        {
+            if (!Directory.Exists(directory))
+                continue;
+
+            foreach (var file in Directory.EnumerateFiles(directory, "*.md", SearchOption.TopDirectoryOnly))
+            {
+                if (Path.GetFileName(file).StartsWith('_'))
+                    continue;
+
+                try
+                {
+                    NotifyBeforeTaskFileRead(file);
+                    var bytes = File.ReadAllBytes(file);
+                    var task = _parser.Parse(Encoding.UTF8.GetString(bytes));
+                    task.ResourceRevision = ResourceMutationService.Revision(bytes);
+                    _lastReadBytes[task.Id] = bytes.ToArray();
+                    var relativePath = Path.GetRelativePath(_vaultPath, file)
+                        .Replace(Path.DirectorySeparatorChar, '/');
+                    result.Add(new ManagedTaskDiscoveryEntry(relativePath, task));
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"Failed to parse {file}: {ex.Message}");
+                }
+            }
+        }
+
+        return result;
+    }
+
     /// <summary>
     /// Builds a result from one managed Task snapshot while its shared Vault
     /// lease is still held. Internal adapters use this to sample adjunct Vault
@@ -225,6 +263,39 @@ public class VaultService
         var task = _parser.Parse(Encoding.UTF8.GetString(bytes));
         task.ResourceRevision = ResourceMutationService.Revision(bytes);
         _lastReadBytes[taskId] = bytes.ToArray();
+        return task;
+    }
+
+    internal GlassworkTask? LoadArchivedTask(string taskId)
+    {
+        _ = GetFilePath(taskId);
+        RunManagedRecovery();
+        using var lease = VaultScopedCoordinator.EnterShared(_vaultPath);
+
+        var absoluteVault = Path.GetFullPath(_vaultPath);
+        var doneDirectory = Path.GetFullPath(Path.Combine(absoluteVault, "done"));
+        var archivedPath = Path.GetFullPath(Path.Combine(doneDirectory, $"{taskId.Trim()}.md"));
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        var vaultPrefix = absoluteVault.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                          + Path.DirectorySeparatorChar;
+        var donePrefix = doneDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                         + Path.DirectorySeparatorChar;
+
+        if (!doneDirectory.StartsWith(vaultPrefix, comparison)
+            || !archivedPath.StartsWith(donePrefix, comparison)
+            || !Directory.Exists(doneDirectory)
+            || (File.GetAttributes(doneDirectory) & FileAttributes.ReparsePoint) != 0
+            || !File.Exists(archivedPath)
+            || (File.GetAttributes(archivedPath) & FileAttributes.ReparsePoint) != 0)
+            return null;
+
+        NotifyBeforeTaskFileRead(archivedPath);
+        var bytes = File.ReadAllBytes(archivedPath);
+        var task = _parser.Parse(Encoding.UTF8.GetString(bytes));
+        task.ResourceRevision = ResourceMutationService.Revision(bytes);
+        _lastReadBytes[taskId.Trim()] = bytes.ToArray();
         return task;
     }
 

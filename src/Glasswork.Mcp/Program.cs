@@ -56,6 +56,7 @@ builder.Services
     .WithStdioServerTransport()
     .WithTools<Glasswork.Mcp.Tools.GlassworkTools>()
     .WithTools<Glasswork.Mcp.Tools.CapabilityTools>()
+    .WithResources<Glasswork.Mcp.AgentGuidanceResources>()
     .WithRequestFilters(filters =>
     {
         filters.AddListToolsFilter(

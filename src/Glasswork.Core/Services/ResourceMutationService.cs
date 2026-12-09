@@ -405,6 +405,14 @@ public sealed partial class ResourceMutationService
         }
     }
 
+    public byte[]? ReadTaskOwnedFile(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        _vault.RunManagedRecovery();
+        using (VaultScopedCoordinator.EnterShared(_vaultPath))
+            return _vault.TryReadOwnedBytesUnsafe(path);
+    }
+
     public ResourceMutationOutcome CommitTaskOwnedFileConditional(
             string path,
             byte[] content,
@@ -424,9 +432,12 @@ public sealed partial class ResourceMutationService
                 var state = ReadState();
                 Prune(state);
 
+                var validPreconditionShape = !overwrite
+                    ? ifAbsent == true && string.IsNullOrWhiteSpace(expectedRevision)
+                    : (ifAbsent == true && string.IsNullOrWhiteSpace(expectedRevision))
+                      || (ifAbsent is null && !string.IsNullOrWhiteSpace(expectedRevision));
                 if (string.IsNullOrWhiteSpace(mutationId)
-                    || (overwrite && current is not null && string.IsNullOrWhiteSpace(expectedRevision))
-                    || (!overwrite && ifAbsent != true))
+                    || !validPreconditionShape)
                     return new ResourceMutationOutcome(
                         mutationId ?? string.Empty, "precondition_required", false, expectedRevision,
                         current is null ? null : Revision(current), null,
@@ -442,6 +453,12 @@ public sealed partial class ResourceMutationService
                 }
 
                 var currentRevision = current is null ? null : Revision(current);
+                if (overwrite && ((current is null && ifAbsent != true)
+                    || (current is not null && string.IsNullOrWhiteSpace(expectedRevision))))
+                    return new ResourceMutationOutcome(
+                        mutationId, "precondition_required", false, expectedRevision,
+                        currentRevision, null,
+                        "Creating an artifact requires if_absent: true; replacing an existing artifact requires if_revision.");
                 if (!overwrite && current is not null)
                     return Record(state, mutationId, hash, new ResourceMutationOutcome(
                         mutationId, "conflict", false, null, currentRevision, null,
@@ -553,7 +570,110 @@ public sealed partial class ResourceMutationService
         string? taskId,
         string? ifRevision,
         JsonElement fields,
-        bool preserveExistingUnknownSizes = false)
+        bool preserveExistingUnknownSizes = false,
+        bool protectDone = false) =>
+        TransactSingleTaskOperation(
+            mutationId,
+            taskId,
+            ifRevision,
+            "set_task_fields",
+            fields,
+            task => ApplyFields(task, fields, preserveExistingUnknownSizes),
+            protectDone);
+
+    public ResourceMutationOutcome AppendSubtask(
+        string? mutationId,
+        string? taskId,
+        string? ifRevision,
+        string title,
+        string? size)
+    {
+        var request = JsonSerializer.SerializeToElement(new { title, size });
+        return TransactSingleTaskOperation(
+            mutationId,
+            taskId,
+            ifRevision,
+            "append_subtask",
+            request,
+            task =>
+            {
+                TaskService.EnsureCanMutate(task);
+                if (string.IsNullOrWhiteSpace(title))
+                    return "Subtask title cannot be empty.";
+                if (!string.IsNullOrWhiteSpace(size) && !SizeBuckets.TryParse(size, out _))
+                    return "size must be quick, short, focus, deep, break_down, or null.";
+                task.Subtasks.Add(new SubTask { Text = title, Size = size });
+                return null;
+            });
+    }
+
+    public ResourceMutationOutcome UpdateSubtask(
+        string? mutationId,
+        string? taskId,
+        string? ifRevision,
+        int subtaskIndex,
+        ManagedSubtaskUpdate update)
+    {
+        ArgumentNullException.ThrowIfNull(update);
+        var request = JsonSerializer.SerializeToElement(new { subtask_index = subtaskIndex, update });
+        return TransactSingleTaskOperation(
+            mutationId,
+            taskId,
+            ifRevision,
+            "update_subtask",
+            request,
+            task =>
+            {
+                TaskService.EnsureCanMutate(task);
+                if (subtaskIndex < 0 || subtaskIndex >= task.Subtasks.Count)
+                    return $"Subtask index {subtaskIndex} out of range. Task has {task.Subtasks.Count} subtasks.";
+                if (update.HasStatus
+                    && update.Status is not null
+                    && update.Status is not ("todo" or "in_progress" or "blocked" or "done" or "dropped"))
+                    return $"Invalid status '{update.Status}'. Must be one of: todo, in_progress, blocked, done, dropped.";
+                var subtask = task.Subtasks[subtaskIndex];
+                var resultingStatus = update.HasStatus ? update.Status : subtask.Status;
+                var blocker = update.HasBlocker
+                    ? update.Blocker?.Trim()
+                    : subtask.Metadata.GetValueOrDefault("blocker");
+                if ((update.HasStatus || update.HasBlocker)
+                    && resultingStatus == "blocked"
+                    && string.IsNullOrWhiteSpace(blocker))
+                    return "A blocker reason is required when a Subtask is blocked.";
+                if (update.HasBlocker && resultingStatus != "blocked")
+                    return "A blocker reason can only be set on a blocked Subtask.";
+                if (update.HasSize
+                    && !string.IsNullOrWhiteSpace(update.Size)
+                    && !SizeBuckets.TryParse(update.Size, out _))
+                    return "size must be quick, short, focus, deep, break_down, or null.";
+
+                if (update.HasStatus)
+                {
+                    subtask.Status = update.Status;
+                    subtask.IsCompleted = update.Status is "done" or "dropped";
+                }
+                if (update.HasStatus && update.Status != "blocked")
+                    subtask.Metadata.Remove("blocker");
+                if (update.HasBlocker)
+                    subtask.Metadata["blocker"] = update.Blocker!.Trim();
+                if (update.HasTitle)
+                    subtask.Text = update.Title ?? string.Empty;
+                if (update.HasNotes)
+                    subtask.Notes = update.Notes ?? string.Empty;
+                if (update.HasSize)
+                    subtask.Size = SizeBuckets.NormalizeRaw(update.Size);
+                return null;
+            });
+    }
+
+    private ResourceMutationOutcome TransactSingleTaskOperation(
+        string? mutationId,
+        string? taskId,
+        string? ifRevision,
+        string operation,
+        JsonElement request,
+        Func<GlassworkTask, string?> apply,
+        bool protectDone = false)
     {
         var notifications = new HashSet<string>(StringComparer.Ordinal);
         ResourceMutationOutcome? result = null;
@@ -567,10 +687,11 @@ public sealed partial class ResourceMutationService
                     mutationId,
                     taskId,
                     ifRevision,
-                    "set_task_fields",
-                    fields,
-                    task => ApplyFields(task, fields, preserveExistingUnknownSizes),
-                    notifications);
+                    operation,
+                    request,
+                    apply,
+                    notifications,
+                    protectDone);
             }
         }
         catch
@@ -776,7 +897,8 @@ public sealed partial class ResourceMutationService
         string operation,
         JsonElement payload,
         Func<GlassworkTask, string?> apply,
-        ISet<string> notifications)
+        ISet<string> notifications,
+        bool protectDone = false)
     {
         var state = ReadState();
         Prune(state);
@@ -829,6 +951,12 @@ public sealed partial class ResourceMutationService
                     mutationId, "conflict", false, ifRevision, currentRevision,
                     Snapshot(currentTask, currentRevision),
                     "if_revision does not match the current Resource Revision."));
+        if (protectDone && currentTask.IsDone)
+            return Record(state, mutationId, requestHash,
+                new ResourceMutationOutcome(
+                    mutationId, "validation_error", false, ifRevision, currentRevision,
+                    Snapshot(currentTask, currentRevision),
+                    "Done Tasks are terminal and cannot be changed through this managed update."));
 
         var staged = _parser.Parse(Encoding.UTF8.GetString(bytes));
         string? error;
@@ -1562,6 +1690,28 @@ public sealed partial class ResourceMutationService
         }
 
         var existingBytes = _vault.TryReadBytesUnsafe(taskId);
+        if (existingBytes is null)
+        {
+            var doneDirectory = Path.Combine(_vault.VaultPath, "done");
+            if (Directory.Exists(doneDirectory))
+            {
+                if ((File.GetAttributes(doneDirectory) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return Record(state, mutationId, requestHash,
+                        new ResourceMutationOutcome(
+                            mutationId, "validation_error", false, null, null, null,
+                            "Task discovery cannot use a reparse-point done directory."));
+                }
+
+                var archivedPath = Path.Combine(doneDirectory, $"{taskId}.md");
+                if (File.Exists(archivedPath))
+                {
+                    _vault.NotifyBeforeTaskFileRead(archivedPath);
+                    existingBytes = File.ReadAllBytes(archivedPath);
+                }
+            }
+        }
+
         if (existingBytes is not null)
         {
             var currentRevision = Revision(existingBytes);
@@ -1698,7 +1848,10 @@ public sealed partial class ResourceMutationService
                     if (property.Value.ValueKind == JsonValueKind.Object && property.Value.TryGetProperty("append", out var append))
                     {
                         var addition = ReadString(append, "notes.append") ?? string.Empty;
-                        task.Notes = string.IsNullOrEmpty(task.Notes) ? addition : $"{task.Notes}\n{addition}";
+                        task.Notes = property.Value.TryGetProperty("append_style", out var appendStyle)
+                            && string.Equals(ReadString(appendStyle, "notes.append_style"), "paragraph", StringComparison.Ordinal)
+                                ? TaskNotesUpdatePolicy.Apply(task.Notes, new TaskNotesUpdate(addition, Append: true))
+                                : string.IsNullOrEmpty(task.Notes) ? addition : $"{task.Notes}\n{addition}";
                     }
                     else task.Notes = ReadString(property.Value, property.Name) ?? string.Empty;
                     break;
@@ -1794,7 +1947,13 @@ public sealed partial class ResourceMutationService
     {
         var raw = ReadString(value, name);
         if (raw is null) return null;
-        if (DateTime.TryParseExact(raw, "yyyy-MM-dd", null, System.Globalization.DateTimeStyles.None, out var date)) return date;
+        if (DateTime.TryParseExact(
+                raw,
+                "yyyy-MM-dd",
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None,
+                out var date))
+            return date;
         throw new FormatException($"{name} must use yyyy-MM-dd.");
     }
 
