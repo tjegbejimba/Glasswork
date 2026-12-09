@@ -1,10 +1,12 @@
 # Glasswork agent bootstrap
 
-Prefer the installed `glasswork` CLI when shell execution is available. If it is unavailable, use Glasswork's MCP tools; an MCP-only host can read `glasswork://guidance/bootstrap` and the task guide resource from its connected Glasswork MCP server.
+Prefer the installed `glasswork` CLI when shell execution is available. If it is unavailable, use Glasswork's MCP tools; an MCP-only host can read `glasswork://guidance/bootstrap` and the relevant workflow guide from its connected Glasswork MCP server.
 
-Start with `glasswork --help`, `glasswork --version`, and `glasswork capabilities --json`. These discovery commands and `glasswork guide bootstrap` do not require a Vault. Use `glasswork vault resolve --json` to inspect the selected Vault before a task operation. A missing or invalid Vault is a setup failure: configure one explicitly with `--vault <vault-root>` or set up Glasswork's normal Vault preference; task commands never create a Vault.
+Start with `glasswork --help`, `glasswork --version`, and `glasswork capabilities --json`. These discovery commands and `glasswork guide bootstrap` do not require a Vault. Use `glasswork guide plan-my-day` for the version-matched My Day planning workflow. Use `glasswork vault resolve --json` to inspect the selected Vault before a task operation. A missing or invalid Vault is a setup failure: configure one explicitly with `--vault <vault-root>` or set up Glasswork's normal Vault preference; task commands never create a Vault.
 
-This CLI slice supports only Task reads and guarded Notes updates. Read the Task and retain its `resource_revision` before changing Notes:
+For planning, `glasswork my-day list`, `glasswork backlog list`, `glasswork overdue list`, `glasswork task query`, and `glasswork task search` provide bounded candidate evidence; `glasswork task my-day-set` and `glasswork task my-day-toggle` apply guarded date-scoped My Day changes. These commands do not autonomously rank or plan tasks. Read `glasswork guide plan-my-day` for evidence limits, approvals, and recovery.
+
+The CLI also supports Task reads and guarded Notes updates. Read the Task and retain its `resource_revision` before changing Notes:
 
 ```text
 glasswork task read <task-id> --json

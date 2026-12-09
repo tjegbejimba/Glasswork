@@ -46,7 +46,14 @@ public sealed class GlassworkCliProcessTests
             .EnumerateArray()
             .Select(operation => operation.GetString())
             .ToArray();
-        CollectionAssert.AreEquivalent(new[] { "task.read", "task.notes.update", "vault.resolve" }, supported);
+        CollectionAssert.AreEquivalent(
+            new[]
+            {
+                "backlog.list", "my-day.list", "overdue.list", "task.query",
+                "task.read", "task.search", "task.my-day.set", "task.my-day.toggle",
+                "task.notes.update", "vault.resolve",
+            },
+            supported);
 
         var guide = await RunCliAsync("guide", "bootstrap");
         Assert.AreEqual(0, guide.ExitCode, guide.StandardError);

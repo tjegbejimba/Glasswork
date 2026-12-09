@@ -17,6 +17,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Glasswork.Mcp\Glasswork.Mcp.csproj" />
+    <ProjectReference Include="..\..\src\Glasswork.Cli\Glasswork.Cli.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
   <ItemGroup>

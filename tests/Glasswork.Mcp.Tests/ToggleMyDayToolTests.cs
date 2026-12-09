@@ -16,7 +16,11 @@ public class ToggleMyDayToolTests
     [TestInitialize]
     public void Setup()
     {
-        _vaultDir = Path.Combine(Path.GetTempPath(), "glasswork-toggle-my-day-tests", Guid.NewGuid().ToString("N"));
+        _vaultDir = Path.Combine(
+            FindRepositoryRoot(),
+            ".artifacts",
+            "test-vaults",
+            "glasswork-toggle-my-day-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_vaultDir);
         _tools = new GlassworkTools(new VaultContext(_vaultDir));
         _vault = new VaultService(Path.Combine(_vaultDir, "wiki", "todo"));
@@ -29,6 +33,17 @@ public class ToggleMyDayToolTests
             Directory.Delete(_vaultDir, recursive: true);
     }
 
+    private static string FindRepositoryRoot()
+    {
+        for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "Glasswork.slnx")))
+                return directory.FullName;
+        }
+
+        throw new DirectoryNotFoundException("Could not locate the Glasswork repository root.");
+    }
+
     // ───────────────────────────── toggle_my_day ────────────────────────────
 
     [TestMethod]
@@ -37,6 +52,10 @@ public class ToggleMyDayToolTests
         // Arrange: create a task
         var addJson = _tools.AddTask("Test task");
         var taskId = JsonDocument.Parse(addJson).RootElement.GetProperty("task_id").GetString()!;
+        var originalTask = _vault.Load(taskId)!;
+        originalTask.Description = "Stable framing";
+        originalTask.Notes = "Keep this note";
+        _vault.Save(originalTask);
 
         // Act: toggle in_my_day to true
         var toggleJson = _tools.ToggleMyDay(taskId, in_my_day: true);
@@ -52,6 +71,8 @@ public class ToggleMyDayToolTests
         var task = _vault.Load(taskId);
         Assert.IsNotNull(task.MyDay, "my_day field must be set when in_my_day=true.");
         Assert.AreEqual(DateTime.Today, task.MyDay!.Value.Date, "my_day must be today's date.");
+        Assert.AreEqual("Stable framing", task.Description);
+        Assert.AreEqual("Keep this note", task.Notes);
     }
 
     [TestMethod]

@@ -1797,7 +1797,13 @@ public sealed partial class ResourceMutationService
     {
         var raw = ReadString(value, name);
         if (raw is null) return null;
-        if (DateTime.TryParseExact(raw, "yyyy-MM-dd", null, System.Globalization.DateTimeStyles.None, out var date)) return date;
+        if (DateTime.TryParseExact(
+                raw,
+                "yyyy-MM-dd",
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None,
+                out var date))
+            return date;
         throw new FormatException($"{name} must use yyyy-MM-dd.");
     }
 

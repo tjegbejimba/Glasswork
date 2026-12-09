@@ -21,4 +21,9 @@ public sealed class AgentGuidanceResources
     [Description("Version-matched instructions for the supported Task-read and guarded Notes-update operations.")]
     public static string TaskReadUpdate() =>
         AgentGuideCatalog.Read("task-read-update")!;
+
+    [McpServerResource(UriTemplate = "glasswork://guidance/plan-my-day", Name = "Plan My Day", MimeType = "text/markdown")]
+    [Description("Version-matched planning workflow using bounded Task evidence and guarded My Day operations.")]
+    public static string PlanMyDay() =>
+        AgentGuideCatalog.Read("plan-my-day")!;
 }

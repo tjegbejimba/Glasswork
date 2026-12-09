@@ -1,0 +1,314 @@
+using System.Diagnostics;
+using System.Text.Json;
+using Glasswork.Core.Models;
+using Glasswork.Core.Services;
+using Glasswork.Mcp;
+using Glasswork.Mcp.Tools;
+
+namespace Glasswork.Mcp.Tests;
+
+[TestClass]
+public sealed class GlassworkCliPlanningProcessTests
+{
+    private string _vaultRoot = null!;
+    private VaultService _vault = null!;
+
+    [TestInitialize]
+    public void Setup()
+    {
+        _vaultRoot = Path.Combine(
+            FindRepositoryRoot(),
+            ".artifacts",
+            "test-vaults",
+            "glasswork-cli-planning-" + Guid.NewGuid().ToString("N"));
+        _vault = new VaultService(Path.Combine(_vaultRoot, "wiki", "todo"));
+    }
+
+    [TestCleanup]
+    public void Cleanup()
+    {
+        if (Directory.Exists(_vaultRoot))
+            Directory.Delete(_vaultRoot, recursive: true);
+    }
+
+    [TestMethod]
+    public async Task PlanningReadsMatchMcpAndRetainMyDayAndBacklogSemantics()
+    {
+        var today = DateTime.Today;
+        var todayTask = new GlassworkTask
+        {
+            Id = "today-pin",
+            Title = "Pinned for today",
+            Type = GlassworkTask.Types.Bug,
+            MyDay = today,
+        };
+        var dueTask = new GlassworkTask
+        {
+            Id = "due-today",
+            Title = "Due today",
+            Due = today,
+        };
+        var stalePin = new GlassworkTask
+        {
+            Id = "stale-pin",
+            Title = "Pinned yesterday",
+            MyDay = today.AddDays(-1),
+        };
+        var blockedTask = new GlassworkTask
+        {
+            Id = "blocked-today",
+            Title = "Blocked today",
+            Status = GlassworkTask.Statuses.Blocked,
+            BlockedReason = "Waiting for review",
+            BlockedAt = new DateTimeOffset(DateTime.SpecifyKind(today.AddDays(-1), DateTimeKind.Utc)),
+            BlockedFromStatus = GlassworkTask.Statuses.Todo,
+            BlockedMetadataState = BlockedMetadataState.Valid,
+            MyDay = today,
+        };
+        var pbiContainer = new GlassworkTask
+        {
+            Id = "pbi-container",
+            Title = "PBI container",
+            Type = GlassworkTask.Types.Pbi,
+            Due = today,
+        };
+        foreach (var task in new[] { todayTask, dueTask, stalePin, blockedTask, pbiContainer })
+            _vault.Save(task);
+
+        using var myDay = JsonDocument.Parse(await RunCliAsync(
+            "my-day", "list", "--vault", _vaultRoot, "--json"));
+        using var backlog = JsonDocument.Parse(await RunCliAsync(
+            "backlog", "list", "--vault", _vaultRoot, "--json"));
+        using var mcpMyDay = JsonDocument.Parse(new GlassworkTools(new VaultContext(_vaultRoot)).GetMyDay());
+
+        var myDayTasks = myDay.RootElement.GetProperty("tasks").EnumerateArray().ToArray();
+        var mcpTasks = mcpMyDay.RootElement.GetProperty("tasks").EnumerateArray().ToArray();
+        CollectionAssert.AreEquivalent(
+            mcpTasks.Select(task => task.GetProperty("id").GetString()).ToArray(),
+            myDayTasks.Select(task => task.GetProperty("id").GetString()).ToArray());
+        CollectionAssert.AreEquivalent(
+            new[] { "today-pin", "due-today" },
+            myDayTasks.Select(task => task.GetProperty("id").GetString()).ToArray());
+        var pinned = myDayTasks.Single(task => task.GetProperty("id").GetString() == "today-pin");
+        Assert.AreEqual("bug", pinned.GetProperty("type").GetString());
+        Assert.AreEqual(today.ToString("yyyy-MM-dd"), pinned.GetProperty("scheduled").GetString());
+        var due = myDayTasks.Single(task => task.GetProperty("id").GetString() == "due-today");
+        Assert.IsNull(due.GetProperty("scheduled").GetString());
+
+        var backlogTasks = backlog.RootElement.GetProperty("tasks").EnumerateArray().ToArray();
+        var backlogIds = backlogTasks.Select(task => task.GetProperty("id").GetString()).ToArray();
+        CollectionAssert.Contains(backlogIds, "pbi-container");
+        CollectionAssert.Contains(backlogIds, "blocked-today");
+        CollectionAssert.Contains(backlogIds, "stale-pin");
+        var blocked = backlogTasks.Single(task => task.GetProperty("id").GetString() == "blocked-today");
+        Assert.AreEqual("blocked", blocked.GetProperty("status").GetString());
+        Assert.IsFalse(blocked.GetProperty("ready").GetBoolean());
+        var stale = backlogTasks.Single(task => task.GetProperty("id").GetString() == "stale-pin");
+        Assert.AreEqual(today.AddDays(-1).ToString("yyyy-MM-dd"), stale.GetProperty("scheduled").GetString());
+    }
+
+    [TestMethod]
+    public async Task PlanningDiscoverySupportsOverdueQueryAndSearchWithBoundedResults()
+    {
+        _vault.Save(new GlassworkTask
+        {
+            Id = "overdue-planning",
+            Title = "Overdue planning item",
+            Due = DateTime.Today.AddDays(-2),
+            MyDay = DateTime.Today,
+            Tags = ["planning-query"],
+        });
+        _vault.Save(new GlassworkTask
+        {
+            Id = "overdue-not-pinned",
+            Title = "Overdue but not pinned",
+            Due = DateTime.Today.AddDays(-1),
+        });
+        _vault.Save(new GlassworkTask
+        {
+            Id = "completed-overdue",
+            Title = "Completed old item",
+            Status = GlassworkTask.Statuses.Done,
+            Due = DateTime.Today.AddDays(-3),
+            CompletedAt = DateTime.Today.AddDays(-2),
+        });
+
+        using var overdue = JsonDocument.Parse(await RunCliAsync(
+            "overdue", "list", "--vault", _vaultRoot, "--json"));
+        using var myDayOverdue = JsonDocument.Parse(await RunCliAsync(
+            "overdue", "list", "--my-day-only", "--vault", _vaultRoot, "--json"));
+        using var query = JsonDocument.Parse(await RunCliAsync(
+            "task", "query", "--status", "todo", "--tag", "planning-query",
+            "--vault", _vaultRoot, "--json"));
+        using var search = JsonDocument.Parse(await RunCliAsync(
+            "task", "search", "Overdue planning item", "--vault", _vaultRoot, "--json"));
+
+        CollectionAssert.AreEquivalent(
+            new[] { "overdue-planning", "overdue-not-pinned" },
+            overdue.RootElement.GetProperty("tasks").EnumerateArray()
+                .Select(task => task.GetProperty("id").GetString()).ToArray());
+        CollectionAssert.AreEquivalent(
+            new[] { "overdue-planning" },
+            myDayOverdue.RootElement.GetProperty("tasks").EnumerateArray()
+                .Select(task => task.GetProperty("id").GetString()).ToArray());
+        var queryTask = query.RootElement.GetProperty("tasks").EnumerateArray().Single();
+        Assert.AreEqual("overdue-planning", queryTask.GetProperty("id").GetString());
+        Assert.IsNotNull(queryTask.GetProperty("resourceRevision").GetString());
+        var searchTask = search.RootElement.GetProperty("tasks").EnumerateArray().Single();
+        Assert.AreEqual("overdue-planning", searchTask.GetProperty("id").GetString());
+        Assert.IsGreaterThan(0, searchTask.GetProperty("matchedIn").GetArrayLength());
+    }
+
+    [TestMethod]
+    public async Task MyDayMutationIsGuardedAndPreservesUnrelatedTaskContent()
+    {
+        _vault.Save(new GlassworkTask
+        {
+            Id = "guarded-plan",
+            Title = "Guarded plan",
+            Description = "Stable framing",
+            Notes = "Existing Notes",
+            Due = DateTime.Today,
+            Subtasks = [new SubTask { Text = "Unrelated step" }],
+        });
+        var observed = _vault.Load("guarded-plan")!;
+
+        var applied = await RunCliProcessAsync(
+            "task", "my-day-set", "guarded-plan",
+            "--date", "2030-05-08",
+            "--if-revision", observed.ResourceRevision!,
+            "--mutation-id", "planning-approved-pin",
+            "--vault", _vaultRoot,
+            "--json");
+        Assert.AreEqual(0, applied.ExitCode, applied.StandardError + applied.StandardOutput);
+        using var appliedResult = JsonDocument.Parse(applied.StandardOutput);
+        Assert.IsTrue(appliedResult.RootElement.GetProperty("ok").GetBoolean());
+        Assert.AreEqual("applied", appliedResult.RootElement.GetProperty("mutation").GetProperty("outcome").GetString());
+        CollectionAssert.AreEqual(
+            new[] { "scheduled" },
+            appliedResult.RootElement.GetProperty("mutation").GetProperty("updatedFields")
+                .EnumerateArray().Select(field => field.GetString()).ToArray());
+
+        var updated = _vault.Load("guarded-plan")!;
+        Assert.AreEqual(new DateTime(2030, 5, 8), updated.MyDay);
+        Assert.AreEqual("Stable framing", updated.Description);
+        Assert.AreEqual("Existing Notes", updated.Notes);
+        Assert.AreEqual(DateTime.Today, updated.Due);
+        Assert.AreEqual("Unrelated step", updated.Subtasks.Single().Text);
+
+        var stale = await RunCliProcessAsync(
+            "task", "my-day-toggle", "guarded-plan",
+            "--in-my-day", "true",
+            "--if-revision", observed.ResourceRevision!,
+            "--mutation-id", "stale-plan-pin",
+            "--vault", _vaultRoot,
+            "--json");
+        Assert.AreEqual(5, stale.ExitCode);
+        using var staleResult = JsonDocument.Parse(stale.StandardOutput);
+        Assert.AreEqual("conflict", staleResult.RootElement.GetProperty("mutation").GetProperty("outcome").GetString());
+        Assert.AreEqual(new DateTime(2030, 5, 8), _vault.Load("guarded-plan")!.MyDay);
+
+        updated = _vault.Load("guarded-plan")!;
+        var clear = await RunCliProcessAsync(
+            "task", "my-day-toggle", "guarded-plan",
+            "--in-my-day", "false",
+            "--if-revision", updated.ResourceRevision!,
+            "--mutation-id", "clear-plan-pin",
+            "--vault", _vaultRoot,
+            "--json");
+        Assert.AreEqual(0, clear.ExitCode, clear.StandardError + clear.StandardOutput);
+        Assert.IsNull(_vault.Load("guarded-plan")!.MyDay);
+
+        using var afterClear = JsonDocument.Parse(await RunCliAsync("my-day", "list", "--vault", _vaultRoot, "--json"));
+        var remaining = afterClear.RootElement.GetProperty("tasks")
+            .EnumerateArray()
+            .Single(task => task.GetProperty("id").GetString() == "guarded-plan");
+        Assert.IsTrue(remaining.GetProperty("inMyDayToday").GetBoolean(), "The due date continues to virtually promote the Task.");
+    }
+
+    [TestMethod]
+    public async Task PlanningGuideIsAvailableFromTheMatchingCliWithoutAVault()
+    {
+        var manifestText = await RunCliAsync("guide", "manifest");
+        using var manifest = JsonDocument.Parse(manifestText);
+        Assert.IsTrue(manifest.RootElement.GetProperty("guides").GetRawText().Contains("plan-my-day", StringComparison.Ordinal));
+        using var capabilities = JsonDocument.Parse(await RunCliAsync("capabilities", "--json"));
+        var operations = capabilities.RootElement.GetProperty("operations")
+            .EnumerateArray().Select(operation => operation.GetString()).ToArray();
+        CollectionAssert.IsSubsetOf(
+            new[]
+            {
+                "backlog.list", "my-day.list", "overdue.list", "task.query",
+                "task.search", "task.my-day.set", "task.my-day.toggle",
+            },
+            operations);
+
+        var guide = await RunCliAsync("guide", "plan-my-day");
+        StringAssert.Contains(guide, "Guarded autopilot");
+        StringAssert.Contains(guide, "Microsoft 365 access remains in the host's existing Work IQ/Microsoft 365 tools");
+        StringAssert.Contains(guide, "capped at three");
+        StringAssert.Contains(guide, "Do not blindly retry");
+
+        var entryPoint = File.ReadAllText(Path.Combine(
+            FindRepositoryRoot(),
+            "skills",
+            "plan-my-day",
+            "SKILL.md"));
+        StringAssert.Contains(entryPoint, "glasswork guide plan-my-day");
+        StringAssert.Contains(entryPoint, "glasswork://guidance/plan-my-day");
+    }
+
+    private static async Task<string> RunCliAsync(params string[] args)
+    {
+        var result = await RunCliProcessAsync(args);
+        Assert.AreEqual(0, result.ExitCode, result.StandardError);
+        return result.StandardOutput;
+    }
+
+    private static async Task<CliProcessResult> RunCliProcessAsync(params string[] args)
+    {
+        var repositoryRoot = FindRepositoryRoot();
+        var configuration = new DirectoryInfo(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar)).Parent!.Name;
+        var cliAssembly = Path.Combine(
+            repositoryRoot,
+            "src",
+            "Glasswork.Cli",
+            "bin",
+            configuration,
+            "net10.0",
+            "Glasswork.Cli.dll");
+        Assert.IsTrue(File.Exists(cliAssembly), $"CLI assembly was not built: {cliAssembly}");
+
+        var startInfo = new ProcessStartInfo("dotnet")
+        {
+            WorkingDirectory = repositoryRoot,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        startInfo.ArgumentList.Add(cliAssembly);
+        foreach (var argument in args)
+            startInfo.ArgumentList.Add(argument);
+
+        using var process = Process.Start(startInfo)!;
+        process.StandardInput.Close();
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        return new CliProcessResult(process.ExitCode, await stdout, await stderr);
+    }
+
+    private static string FindRepositoryRoot()
+    {
+        for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "Glasswork.slnx")))
+                return directory.FullName;
+        }
+
+        throw new DirectoryNotFoundException("Could not locate the Glasswork repository root.");
+    }
+
+    private sealed record CliProcessResult(int ExitCode, string StandardOutput, string StandardError);
+}
