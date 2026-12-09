@@ -1698,7 +1698,10 @@ public sealed partial class ResourceMutationService
                     if (property.Value.ValueKind == JsonValueKind.Object && property.Value.TryGetProperty("append", out var append))
                     {
                         var addition = ReadString(append, "notes.append") ?? string.Empty;
-                        task.Notes = string.IsNullOrEmpty(task.Notes) ? addition : $"{task.Notes}\n{addition}";
+                        task.Notes = property.Value.TryGetProperty("append_style", out var appendStyle)
+                            && string.Equals(ReadString(appendStyle, "notes.append_style"), "paragraph", StringComparison.Ordinal)
+                                ? TaskNotesUpdatePolicy.Apply(task.Notes, new TaskNotesUpdate(addition, Append: true))
+                                : string.IsNullOrEmpty(task.Notes) ? addition : $"{task.Notes}\n{addition}";
                     }
                     else task.Notes = ReadString(property.Value, property.Name) ?? string.Empty;
                     break;

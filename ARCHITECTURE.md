@@ -27,6 +27,10 @@ agent edits, git pulls), and serializes back without losing user content.
   every Research Topic opt-in, and every Research Change Log.
 - **Key services**: `VaultService`, `ResourceMutationService`,
   `FileWatcherService`, `SelfWriteCoordinator`.
+- **Managed Task operation boundary**: `ManagedTaskOperations` in Core provides
+  transport-neutral managed Task reads and guarded Task updates, including
+  Notes normalization. Transport adapters map their inputs and outputs while
+  delegating revision checks and mutation effects to the existing Core services.
 - **Speaks to**: Task Model (parses files into models), Presentation (raises
   `TaskFileChangedExternally` events).
 - **Does not own**: anything ephemeral, anything UI.

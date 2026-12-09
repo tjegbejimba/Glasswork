@@ -1825,6 +1825,49 @@ public class GlassworkToolsTests
     }
 
     [TestMethod]
+    public void GetTaskRevision_GuardsNotesUpdateThroughManagedBoundary()
+    {
+        var addJson = _tools.AddTask("Read then write", description: "Stable Description");
+        var taskId = JsonDocument.Parse(addJson).RootElement.GetProperty("task_id").GetString()!;
+        var task = _vault.Load(taskId)!;
+        task.Notes = "Existing Notes";
+        task.Subtasks.Add(new SubTask { Text = "Unrelated Subtask" });
+        _vault.Save(task);
+
+        using var read = JsonDocument.Parse(_tools.GetTask(taskId));
+        var revision = read.RootElement.GetProperty("resource_revision").GetString()!;
+        using var fields = JsonDocument.Parse("""{ "notes": { "value": "Appended Notes", "append": true } }""");
+
+        using var update = JsonDocument.Parse(_tools.UpdateTask(
+            taskId,
+            fields.RootElement,
+            "mcp-notes-workflow",
+            revision));
+        var updatedTask = _vault.Load(taskId)!;
+
+        Assert.AreEqual("Stable Description", updatedTask.Description);
+        Assert.AreEqual("Existing Notes\n\nAppended Notes", updatedTask.Notes);
+        Assert.AreEqual("Unrelated Subtask", updatedTask.Subtasks.Single().Text);
+        CollectionAssert.AreEqual(new[] { "notes" }, UpdatedFieldsFrom(update.RootElement.GetRawText()));
+        Assert.AreEqual(
+            updatedTask.ResourceRevision,
+            update.RootElement.GetProperty("resource_revision").GetString());
+    }
+
+    [TestMethod]
+    public void UpdateTask_InvalidNotesRetainsStructuredErrorAndDoesNotWrite()
+    {
+        var addJson = _tools.AddTask("Invalid Notes", notes: "Keep these Notes");
+        var taskId = JsonDocument.Parse(addJson).RootElement.GetProperty("task_id").GetString()!;
+        using var fields = JsonDocument.Parse("""{ "notes": 42 }""");
+
+        using var result = JsonDocument.Parse(_tools.UpdateTask(taskId, fields.RootElement));
+
+        Assert.AreEqual("invalid_notes", result.RootElement.GetProperty("error").GetString());
+        Assert.AreEqual("Keep these Notes", _vault.Load(taskId)!.Notes);
+    }
+
+    [TestMethod]
     public void UpdateTask_InvalidStatus_ReturnsStructuredError()
     {
         var addJson = _tools.AddTask("Task");
