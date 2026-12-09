@@ -147,10 +147,10 @@ dotnet test tests\Glasswork.Tests\Glasswork.Tests.csproj
 
 ## Releases
 
-Glasswork ships independently versioned components:
+Glasswork ships independently versioned components. Each project file's `<Version>` is the source of truth:
 
-- **Glasswork.App** — WinUI 3 desktop app. Latest documented release: [`v1.4.2`](docs/releases/v1.4.2.md).
-- **Glasswork.Mcp** — MCP server packaged as the `glasswork-mcp` .NET tool. Current package version: `0.9.0`.
+- **Glasswork.App** — WinUI 3 desktop app.
+- **Glasswork.Mcp** — MCP server packaged as the `glasswork-mcp` .NET tool.
 - **Glasswork.Cli** — cross-platform `glasswork` .NET tool. The CLI package version is also the version of the guidance returned by that CLI.
 
 Release notes live in [`docs/releases/`](docs/releases/) and the project changelog lives in [`CHANGELOG.md`](CHANGELOG.md).
