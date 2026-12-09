@@ -24,14 +24,9 @@ evidence and approval inputs in
 They make no ADO/Microsoft 365 service calls and perform no production Vault
 writes.
 
-- Core CLI and prompt/compatibility tests: an earlier run passed 36/36,
-  including the three app-generated lifecycle prompt forms, all five
-  compatibility triggers, start/resume context and progress, and fresh/repeat
-  ADO-backed import with primary-link and metadata assertions. After the ADO
-  fixture was wired into the protected-item scenario, the class run passed
-  35/36; `StartAndResumeProgressOperationsReconcileStaleRevisionAndPreserveExistingWork`
-  returned exit code 6 during `addSubtask`. The same test passed when run
-  alone (1/1), so the class-level Windows result remains mixed.
+- CLI process tests passed 26/26 after fixing the explicit `task context
+  --depth` option; the test invokes the executable with `--depth 1` and checks
+  the returned context.
 - MCP planning/workflow process tests: 8 passed, including bounded planning,
   one approved direct pin with an unapproved Task left unpinned, parked
   wrap-up, explicit completion, stale-write rejection without a second
@@ -61,21 +56,32 @@ generative agent host. No production external-system integration was used.
 | Uncertain write | Persist Artifact through CLI while discarding the response; replay through MCP with `lost-cli-artifact-response`; read Artifact. | MCP reports replay, the original mutation identity is retained, and one Artifact is present. |
 | MCP-only guidance | Start the standalone server; initialize/list resources; read manifest, bootstrap, and each workflow guide without invoking the CLI. | All six versioned resources are available and the manifest reports the server supplying them. |
 
+## Manual controlled-agent trace
+
+A manual agent used the installed CLI 0.3.0 and MCP 0.12.0 against a newly
+created isolated Vault on Windows 11. The run did not access the production
+Vault, live ADO, Microsoft 365, or personal skill locations. Fixture values
+provided approvals; this does not prove native interactive approval behavior.
+
+Start/resume, parked wrap-up, fixture-approved completion, one fixture-approved
+My Day pin, sprint import/reimport, stale-write rejection without transport
+fallback, and same-mutation-ID MCP replay passed. The run exposed an explicit
+`--depth 1` rejection even though the guide advertised the option. Commit
+`df6c64d` fixes the option validation; the CLI process regression and all 26
+`GlassworkCliProcessTests` pass.
+
+Remaining limits: the My Day pin used the fixture date 2026-09-09, not the
+host date 2026-12-09; no live ADO or Microsoft 365 calls were made; exact
+sprint iteration/assignee resolution was not testable from fixture evidence;
+and fixture approval values are not native user-interactive approvals.
+
 ## Acceptance runs and environment constraints
 
 | Check | Result | Evidence |
 | --- | --- | --- |
-| Targeted Core CLI/prompt suite | Mixed: earlier 36/36; latest 35/36 | `GlassworkCliProcessTests` and `TaskInvocationFormatterTests`; the single failed method passed alone on diagnostic rerun. |
-| Targeted MCP workflow process suite | Passed: 8/8 | `FullyQualifiedName~GlassworkCliPlanningProcessTests` |
-| Targeted MCP-only guidance delivery | Passed: 1/1 | `FullyQualifiedName~AgentGuidanceResourceProcessTests` |
-| Full `Glasswork.Tests` | Failed: 1501 passed, 33 failed | Run exposed a stale expected capability count (corrected; targeted tests passed) plus Windows file-replacement IO errors and file-watcher/debounce timeouts. |
-| Full `Glasswork.Mcp.Tests` | Failed: 417 passed, 2 failed | `ListTasks_FilterByStatus_DoingReturnsInProgress` and `ListSubtasks_ReturnsChildFieldsSizeAndRevisionFromOneSnapshot` failed with `System.IO.IOException: Unable to remove the file to be replaced.` |
-| Full PowerShell script suite | Failed: 215 passed, 1 failed | `CiWorkflow.Tests.ps1`'s Linux portability check could not start Bash: `execvpe(/bin/bash) failed: No such file or directory`; it then observed 1 command instead of 23. The new installer test passed. |
-| Linux CLI/Core/shared-operation runs | Not run | WSL lists only `docker-desktop`; its Bash is absent. `docker info` could not connect to `dockerDesktopLinuxEngine`. Linux results therefore remain unverified. |
+| Windows CI | Passed | [Run 48417295849](https://github.com/tjegbejimba/Glasswork/actions/runs/48417295849): Core 1537/1537, MCP 419/419, Canvas Host 82/82, PowerShell script tests 216/216; app lint and installed CLI qualification passed. |
+| Linux CI | Passed | [Run 48417295849](https://github.com/tjegbejimba/Glasswork/actions/runs/48417295849): Core 1535 passed, 2 skipped (1537 total), MCP 419/419, and installed CLI qualification passed. |
+| CLI process regression suite | Passed: 26/26 | `FullyQualifiedName~GlassworkCliProcessTests` on Windows after the explicit-depth fix. |
+| Installed package qualification | Passed on Windows and Linux | CLI 0.3.0, six guides, 24 command references, and six skills; CI uploaded per-platform qualification JSON. |
 
-The first full Core run preceded correction of its outdated expected operation
-list, so the complete Core suite has not been demonstrated green on Windows.
-The targeted CLI class has both a clean 36/36 run and a later mixed run after
-the fixture update; the one failing method passed alone. Linux must be qualified
-on a real Linux runner with the .NET 10 runtime; Windows results do not imply
-Linux success. macOS is not part of this qualification matrix.
+This qualification does not cover macOS or live external-service behavior.
