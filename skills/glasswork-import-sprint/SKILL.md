@@ -6,7 +6,8 @@ description: 'Import current-sprint ADO work items into Glasswork as todo tasks.
 # Glasswork — Import Sprint
 
 This skill is a compatibility entrypoint. Before importing, load the
-version-matched guide from the installed Glasswork component:
+canonical `glasswork` skill, then retrieve the version-matched guide from the
+installed Glasswork component:
 
 - CLI host: `glasswork guide sprint-import`
 - MCP-only host: `glasswork://guidance/sprint-import` from the connected

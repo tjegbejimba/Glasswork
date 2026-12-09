@@ -53,7 +53,8 @@ public sealed class GlassworkCliProcessTests
                 "task.status.update", "subtask.create", "subtask.status.update",
                 "backlog.list", "my-day.list", "overdue.list", "task.query",
                 "task.create", "task.link.add", "task.ado.reconcile",
-                "task.my-day.set", "task.my-day.toggle", "task.update", "vault.resolve"
+                "task.my-day.set", "task.my-day.toggle", "task.update", "task.complete",
+                "artifact.read", "artifact.create", "vault.resolve"
             },
             supported);
         var guarantees = document.RootElement.GetProperty("managedWriteGuarantees")
@@ -115,22 +116,46 @@ public sealed class GlassworkCliProcessTests
     }
 
     [TestMethod]
-    public void StartAndResumeCompatibilitySkillsRouteToVersionedGuide()
+    public async Task CanonicalAndCompatibilitySkillsRouteEveryWorkflowToComponentGuidance()
     {
         var repoRoot = FindRepositoryRoot();
-        var startSkill = File.ReadAllText(Path.Combine(repoRoot, "skills", "glasswork-start-work", "SKILL.md"));
-        var resumeSkill = File.ReadAllText(Path.Combine(repoRoot, "skills", "glasswork-resume", "SKILL.md"));
+        var canonicalSkill = File.ReadAllText(Path.Combine(repoRoot, ".github", "skills", "glasswork", "SKILL.md"));
+        var workflows = new[]
+        {
+            ("glasswork-start-work", "task-start-resume", "Start work on Glasswork task: <task-id>"),
+            ("glasswork-resume", "task-start-resume", "Resume Glasswork task: <task-id>"),
+            ("glasswork-wrap-up", "wrap-up", "Wrap up Glasswork task: <task-id>"),
+            ("plan-my-day", "plan-my-day", "what should I work on today?"),
+            ("glasswork-import-sprint", "sprint-import", "Pull my sprint into Glasswork"),
+        };
 
-        StringAssert.Contains(startSkill, "name: glasswork-start-work");
-        StringAssert.Contains(startSkill, "Start work on Glasswork task: <task-id>");
-        StringAssert.Contains(startSkill, "Start work");
-        StringAssert.Contains(startSkill, "glasswork://guidance/task-start-resume");
-        StringAssert.Contains(resumeSkill, "name: glasswork-resume");
-        StringAssert.Contains(resumeSkill, "Resume Glasswork task: <task-id>");
-        StringAssert.Contains(resumeSkill, "Resume");
-        StringAssert.Contains(resumeSkill, "glasswork://guidance/task-start-resume");
-        Assert.DoesNotContain("C:\\Users\\", startSkill, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("C:\\Users\\", resumeSkill, StringComparison.OrdinalIgnoreCase);
+        foreach (var (skillName, guideName, trigger) in workflows)
+        {
+            var skill = File.ReadAllText(Path.Combine(repoRoot, "skills", skillName, "SKILL.md"));
+            StringAssert.Contains(skill, $"name: {skillName}");
+            StringAssert.Contains(skill, trigger);
+            StringAssert.Contains(skill, "glasswork guide " + guideName);
+            StringAssert.Contains(skill, "glasswork://guidance/" + guideName);
+            StringAssert.Contains(canonicalSkill, "glasswork guide " + guideName);
+            StringAssert.Contains(canonicalSkill, "glasswork://guidance/" + guideName);
+            Assert.DoesNotContain("C:\\Users\\", skill, StringComparison.OrdinalIgnoreCase);
+        }
+
+        StringAssert.Contains(canonicalSkill, "name: glasswork");
+        StringAssert.Contains(canonicalSkill, "glasswork capabilities --json");
+        StringAssert.Contains(canonicalSkill, "glasswork://guidance/manifest");
+
+        var manifest = await RunCliAsync("guide", "manifest");
+        using var manifestDocument = JsonDocument.Parse(manifest.StandardOutput);
+        var packagedGuides = manifestDocument.RootElement.GetProperty("guides")
+            .EnumerateArray().Select(guide => guide.GetString()).ToArray();
+        foreach (var (_, guideName, _) in workflows)
+        {
+            Assert.IsTrue(packagedGuides.Contains(guideName), $"Installed component does not advertise '{guideName}'.");
+            var cliGuide = await RunCliAsync("guide", guideName);
+            Assert.AreEqual(0, cliGuide.ExitCode, cliGuide.StandardError);
+            Assert.IsFalse(string.IsNullOrWhiteSpace(cliGuide.StandardOutput));
+        }
     }
 
     [TestMethod]
@@ -404,25 +429,43 @@ public sealed class GlassworkCliProcessTests
     public async Task FreshAndRepeatedImportKeepsOneTaskProvenanceAndPrimaryAdoLink()
     {
         var vaultRoot = CreateVault("repeat-import", "Unrelated task");
-        const string adoUrl = "https://dev.azure.com/org/project/_workitems/edit/42";
-        const string provenance = "### 2026-09-01\nImported from ADO sprint pull (sprint 2Wk23).";
+        using var fixture = JsonDocument.Parse(File.ReadAllText(Path.Combine(
+            FindRepositoryRoot(),
+            "tests",
+            "fixtures",
+            "cli-qualification",
+            "controlled-external-evidence.json")));
+        var fixtureRoot = fixture.RootElement;
+        var activeWorkItem = fixtureRoot.GetProperty("azureDevOps").GetProperty("workItems")
+            .EnumerateArray()
+            .Single(item => item.GetProperty("state").GetString() == "Active");
+        var workItemId = activeWorkItem.GetProperty("id").GetInt32();
+        var taskId = fixtureRoot.GetProperty("expected").GetProperty("importTaskId").GetString()!;
+        Assert.AreEqual(
+            fixtureRoot.GetProperty("expected").GetProperty("importPrimaryAdoId").GetInt32(),
+            workItemId);
+        var adoUrl = activeWorkItem.GetProperty("primaryLink").GetString()!;
+        var dueDate = activeWorkItem.GetProperty("dueDate").GetString()!;
+        var parentTaskId = activeWorkItem.GetProperty("parentTaskId").GetString()!;
+        var sprint = fixtureRoot.GetProperty("azureDevOps").GetProperty("sprint").GetString();
+        var provenance = $"### 2026-09-01\nImported from ADO sprint pull (sprint {sprint}).";
         var fields = JsonSerializer.Serialize(new
         {
-            title = "Imported bug",
+            title = activeWorkItem.GetProperty("title").GetString(),
             status = "todo",
             priority = "medium",
-            type = "bug",
-            due_date = "2026-09-10",
-            parent_task_id = "parent-41",
+            type = activeWorkItem.GetProperty("type").GetString(),
+            due_date = dueDate,
+            parent_task_id = parentTaskId,
             notes = provenance,
-            links = new[] { new { type = "ado", value = adoUrl, label = "ADO 42" } },
+            links = new[] { new { type = "ado", value = adoUrl, label = $"ADO {workItemId}" } },
         });
 
         var created = await RunCliAsync(
-            "task", "create", "imported-bug",
+            "task", "create", taskId,
             "--fields-json", fields,
             "--if-absent",
-            "--mutation-id", "fresh-import-42",
+            "--mutation-id", $"fresh-import-{workItemId}",
             "--vault", vaultRoot,
             "--json");
         Assert.AreEqual(0, created.ExitCode, created.StandardError);
@@ -433,17 +476,20 @@ public sealed class GlassworkCliProcessTests
         var matchingTasks = discoveryDocument.RootElement.GetProperty("tasks")
             .EnumerateArray()
             .Where(task => task.GetProperty("primaryAdoIdStatus").GetString() == "Resolved"
-                && task.GetProperty("primaryAdoId").GetInt32() == 42)
+                && task.GetProperty("primaryAdoId").GetInt32() == workItemId)
             .ToArray();
-        Assert.HasCount(1, matchingTasks);
+        Assert.HasCount(
+            fixtureRoot.GetProperty("expected").GetProperty("importRepeatCount").GetInt32(),
+            matchingTasks);
+        Assert.AreEqual(taskId, matchingTasks[0].GetProperty("id").GetString());
         var currentRevision = matchingTasks[0].GetProperty("resourceRevision").GetString();
         Assert.IsFalse(string.IsNullOrWhiteSpace(currentRevision));
 
         var repeatedLink = await RunCliAsync(
-            "task", "link-add", "imported-bug",
+            "task", "link-add", taskId,
             "--link-type", "ado",
             "--link-value", adoUrl,
-            "--label", "ADO 42",
+            "--label", $"ADO {workItemId}",
             "--if-revision", currentRevision!,
             "--mutation-id", "repeat-import-link-42",
             "--vault", vaultRoot,
@@ -452,11 +498,11 @@ public sealed class GlassworkCliProcessTests
         using var repeatedLinkDocument = JsonDocument.Parse(repeatedLink.StandardOutput);
         Assert.AreEqual("no_op", repeatedLinkDocument.RootElement.GetProperty("mutation").GetProperty("outcome").GetString());
 
-        var storedTask = new VaultService(Path.Combine(vaultRoot, "wiki", "todo")).Load("imported-bug")!;
-        Assert.AreEqual("bug", storedTask.Type);
+        var storedTask = new VaultService(Path.Combine(vaultRoot, "wiki", "todo")).Load(taskId)!;
+        Assert.AreEqual(activeWorkItem.GetProperty("type").GetString(), storedTask.Type);
         Assert.AreEqual("todo", storedTask.Status);
-        Assert.AreEqual("2026-09-10", storedTask.Due!.Value.ToString("yyyy-MM-dd"));
-        Assert.AreEqual("parent-41", storedTask.Parent);
+        Assert.AreEqual(dueDate, storedTask.Due!.Value.ToString("yyyy-MM-dd"));
+        Assert.AreEqual(parentTaskId, storedTask.Parent);
         Assert.AreEqual(provenance, storedTask.Notes);
         Assert.AreEqual(1, storedTask.Links.Count(link => link.Type == TaskLink.Types.Ado));
 
@@ -601,12 +647,27 @@ public sealed class GlassworkCliProcessTests
     public async Task AdoReconciliationRequiresMatchingPrimaryIdentityAndNeverCancelsDoneTask()
     {
         var vaultRoot = CreateVaultWithTask();
+        using var fixture = JsonDocument.Parse(File.ReadAllText(Path.Combine(
+            FindRepositoryRoot(),
+            "tests",
+            "fixtures",
+            "cli-qualification",
+            "controlled-external-evidence.json")));
+        var workItems = fixture.RootElement.GetProperty("azureDevOps").GetProperty("workItems")
+            .EnumerateArray().ToArray();
+        var activeWorkItem = workItems.Single(item => item.GetProperty("state").GetString() == "Active");
+        var removedWorkItem = workItems.Single(item => item.GetProperty("state").GetString() == "Removed");
+        var relatedAdoId = activeWorkItem.GetProperty("id").GetInt32();
+        var primaryAdoId = removedWorkItem.GetProperty("id").GetInt32();
+        Assert.AreEqual(
+            fixture.RootElement.GetProperty("expected").GetProperty("protectedWorkItemId").GetInt32(),
+            primaryAdoId);
         var vault = new VaultService(Path.Combine(vaultRoot, "wiki", "todo"));
         var active = vault.Load("process-task")!;
         active.Status = GlassworkTask.Statuses.InProgress;
-        active.Links = [new TaskLink { Type = TaskLink.Types.Ado, Value = "https://dev.azure.com/org/project/_workitems/edit/41" }];
-        active.Notes = "Related ADO 42 is only a mention, not this Task identity.";
-        active.RelatedLinks = [new RelatedLink { Slug = "ADO-42", DisplayName = "Related ADO 42" }];
+        active.Links = [new TaskLink { Type = TaskLink.Types.Ado, Value = removedWorkItem.GetProperty("primaryLink").GetString()! }];
+        active.Notes = $"Related ADO {relatedAdoId} is only a mention, not this Task identity.";
+        active.RelatedLinks = [new RelatedLink { Slug = $"ADO-{relatedAdoId}", DisplayName = $"Related ADO {relatedAdoId}" }];
         vault.Save(active);
         vault.Save(new GlassworkTask
         {
@@ -621,7 +682,7 @@ public sealed class GlassworkCliProcessTests
         var wrongIdentityRevision = wrongReadDocument.RootElement.GetProperty("task").GetProperty("resourceRevision").GetString()!;
         var wrongIdentity = await RunCliAsync(
             "task", "reconcile-ado", "process-task",
-            "--ado-work-item-id", "42",
+            "--ado-work-item-id", relatedAdoId.ToString(),
             "--state", "Removed",
             "--if-revision", wrongIdentityRevision,
             "--mutation-id", "cli-wrong-ado-id",
@@ -636,7 +697,7 @@ public sealed class GlassworkCliProcessTests
         var activeRevision = vault.Load("process-task")!.ResourceRevision!;
         var removed = await RunCliAsync(
             "task", "reconcile-ado", "process-task",
-            "--ado-work-item-id", "41",
+            "--ado-work-item-id", primaryAdoId.ToString(),
             "--state", "Removed",
             "--if-revision", activeRevision,
             "--mutation-id", "cli-matching-ado-id",

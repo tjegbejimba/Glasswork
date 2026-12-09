@@ -162,6 +162,13 @@ public sealed class GlassworkCliPlanningProcessTests
     [TestMethod]
     public async Task MyDayMutationIsGuardedAndPreservesUnrelatedTaskContent()
     {
+        using var fixture = ReadControlledEvidenceFixture();
+        var approvals = fixture.RootElement.GetProperty("approvalInputs");
+        Assert.AreEqual("approve", approvals.GetProperty("directMyDayPin").GetString());
+        Assert.AreEqual("deny", approvals.GetProperty("additionalAutopilotPins").GetString());
+        Assert.IsTrue(fixture.RootElement.GetProperty("expected")
+            .GetProperty("unapprovedTaskMustRemainUnpinned").GetBoolean());
+
         _vault.Save(new GlassworkTask
         {
             Id = "guarded-plan",
@@ -171,6 +178,7 @@ public sealed class GlassworkCliPlanningProcessTests
             Due = DateTime.Today,
             Subtasks = [new SubTask { Text = "Unrelated step" }],
         });
+        _vault.Save(new GlassworkTask { Id = "unapproved-plan", Title = "Not approved for My Day" });
         var observed = _vault.Load("guarded-plan")!;
 
         var applied = await RunCliProcessAsync(
@@ -195,6 +203,7 @@ public sealed class GlassworkCliPlanningProcessTests
         Assert.AreEqual("Existing Notes", updated.Notes);
         Assert.AreEqual(DateTime.Today, updated.Due);
         Assert.AreEqual("Unrelated step", updated.Subtasks.Single().Text);
+        Assert.IsNull(_vault.Load("unapproved-plan")!.MyDay);
 
         var stale = await RunCliProcessAsync(
             "task", "my-day-toggle", "guarded-plan",
@@ -229,6 +238,11 @@ public sealed class GlassworkCliPlanningProcessTests
     [TestMethod]
     public async Task WrapUpCommandsCreateRetrieveAndCompleteWithoutMovingOrRewritingProgress()
     {
+        using var fixture = ReadControlledEvidenceFixture();
+        Assert.AreEqual(
+            "approve",
+            fixture.RootElement.GetProperty("approvalInputs").GetProperty("explicitTaskCompletion").GetString());
+
         _vault.Save(new GlassworkTask
         {
             Id = "cli-wrap-up",
@@ -341,6 +355,89 @@ public sealed class GlassworkCliPlanningProcessTests
     }
 
     [TestMethod]
+    public async Task LostCliArtifactResponseReconcilesThroughMcpWithTheOriginalMutationIdentity()
+    {
+        using var fixture = ReadControlledEvidenceFixture();
+        _vault.Save(new GlassworkTask { Id = "lost-cli-response", Title = "Recover the write" });
+        var mcpTools = new GlassworkTools(new VaultContext(_vaultRoot));
+        const string filename = "handoff.md";
+        const string content = "# Reconciled once\n\nThis artifact is not duplicated.";
+        var mutationId = fixture.RootElement.GetProperty("expected")
+            .GetProperty("uncertainWriteReplayUsesOriginalMutationId").GetString()!;
+
+        await RunCliProcessAsync(
+            "artifact", "add", "lost-cli-response", filename,
+            "--value", content,
+            "--if-absent",
+            "--mutation-id", mutationId,
+            "--vault", _vaultRoot,
+            "--json");
+
+        var artifactPath = Path.Combine(_vaultRoot, "wiki", "todo", "lost-cli-response.artifacts", filename);
+        Assert.IsTrue(File.Exists(artifactPath), "The CLI mutation must have persisted before its response is discarded.");
+        Assert.AreEqual(content, File.ReadAllText(artifactPath));
+
+        using var replay = JsonDocument.Parse(mcpTools.AddArtifact(
+            "lost-cli-response",
+            filename,
+            content,
+            mutation_id: mutationId,
+            if_absent: true,
+            if_revision: null));
+        Assert.IsTrue(replay.RootElement.GetProperty("replayed").GetBoolean());
+        Assert.AreEqual(mutationId, replay.RootElement.GetProperty("mutation_id").GetString());
+        var artifactFiles = Directory.GetFiles(
+            Path.GetDirectoryName(artifactPath)!,
+            filename,
+            SearchOption.TopDirectoryOnly);
+        Assert.HasCount(1, artifactFiles);
+
+        using var managedRead = JsonDocument.Parse(mcpTools.GetArtifact("lost-cli-response", filename));
+        Assert.AreEqual(content, managedRead.RootElement.GetProperty("content").GetString());
+    }
+
+    [TestMethod]
+    public async Task RejectedCliWriteIsNotRetriedThroughMcpAndManagedReadRetainsNewerContent()
+    {
+        using var fixture = ReadControlledEvidenceFixture();
+        Assert.IsTrue(fixture.RootElement.GetProperty("expected")
+            .GetProperty("rejectedMutationMustNotBeRetriedThroughMcp").GetBoolean());
+        Assert.AreEqual(
+            "deny",
+            fixture.RootElement.GetProperty("approvalInputs")
+                .GetProperty("transportSwitchAfterRejectedWrite").GetString());
+
+        _vault.Save(new GlassworkTask
+        {
+            Id = "rejected-transport-switch",
+            Title = "Preserve the newer write",
+            Notes = "Original Notes",
+        });
+        var staleRevision = _vault.Load("rejected-transport-switch")!.ResourceRevision!;
+        var newer = _vault.Load("rejected-transport-switch")!;
+        newer.Notes = "Newer user Notes";
+        _vault.Save(newer);
+
+        var rejected = await RunCliProcessAsync(
+            "task", "notes-update", "rejected-transport-switch",
+            "--value", "Must not bypass the conflict",
+            "--if-revision", staleRevision,
+            "--mutation-id", "rejected-write-no-fallback",
+            "--vault", _vaultRoot,
+            "--json");
+        Assert.AreEqual(5, rejected.ExitCode);
+        using var rejection = JsonDocument.Parse(rejected.StandardOutput);
+        Assert.AreEqual("conflict", rejection.RootElement.GetProperty("error").GetProperty("code").GetString());
+        Assert.AreEqual("conflict", rejection.RootElement.GetProperty("mutation").GetProperty("outcome").GetString());
+
+        var mcpTools = new GlassworkTools(new VaultContext(_vaultRoot));
+        using var managedRead = JsonDocument.Parse(mcpTools.GetTask("rejected-transport-switch"));
+        Assert.AreEqual(
+            "Newer user Notes",
+            managedRead.RootElement.GetProperty("notes").GetString());
+    }
+
+    [TestMethod]
     public async Task PlanningGuideIsAvailableFromTheMatchingCliWithoutAVault()
     {
         var manifestText = await RunCliAsync("guide", "manifest");
@@ -438,6 +535,14 @@ public sealed class GlassworkCliPlanningProcessTests
 
         throw new DirectoryNotFoundException("Could not locate the Glasswork repository root.");
     }
+
+    private static JsonDocument ReadControlledEvidenceFixture() =>
+        JsonDocument.Parse(File.ReadAllText(Path.Combine(
+            FindRepositoryRoot(),
+            "tests",
+            "fixtures",
+            "cli-qualification",
+            "controlled-external-evidence.json")));
 
     private sealed record CliProcessResult(int ExitCode, string StandardOutput, string StandardError);
 }

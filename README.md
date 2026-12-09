@@ -64,13 +64,17 @@ dotnet tool install --tool-path .artifacts\tools --add-source .artifacts\package
 .artifacts\tools\glasswork.exe --help
 ```
 
+The tool targets `net10.0` and requires the .NET 10 runtime. The same package and managed operations are supported on Windows and Linux; the Windows-only Glasswork app is not required.
+
 `glasswork --help`, `glasswork --version`, `glasswork capabilities`, and guide retrieval do not require a Vault. The installed CLI packages the canonical guides from [`guidance/cli/`](guidance/cli/); `glasswork guide manifest` reports the CLI version that supplies them. The MCP server exposes those same authored guides as read-only resources at `glasswork://guidance/manifest`, `glasswork://guidance/bootstrap`, `glasswork://guidance/task-read-update`, `glasswork://guidance/task-start-resume`, `glasswork://guidance/sprint-import`, and `glasswork://guidance/plan-my-day`; its manifest identifies the MCP server version supplying them.
 
-The canonical thin `glasswork` skill is [`.github/skills/glasswork/SKILL.md`](.github/skills/glasswork/SKILL.md). Install or deliberately update a personal copy with `pwsh -File scripts\Install-GlassworkSkill.ps1`; existing copies are not overwritten unless `-Force` is supplied.
+The canonical thin `glasswork` skill is [`.github/skills/glasswork/SKILL.md`](.github/skills/glasswork/SKILL.md). Deliberately install it and all five compatibility entry points with `pwsh -File scripts\Install-GlassworkSkill.ps1 -IncludeCompatibility`; existing copies are not overwritten unless `-Force` is supplied. The compatibility entry points remain repository-owned and contain no independent workflow policy.
 
 The My Day planning guide is [`guidance/cli/plan-my-day.md`](guidance/cli/plan-my-day.md). The existing `plan-my-day` compatibility entry point in [`skills/plan-my-day/SKILL.md`](skills/plan-my-day/SKILL.md) routes to that version-matched guide. The CLI provides bounded `backlog list`, `my-day list`, `overdue list`, `task query`, and `task search` evidence operations. For an approved date-scoped pin, read the Task's Resource Revision and use `glasswork task my-day-set`; use `glasswork task my-day-toggle --in-my-day false` to clear its direct pin. These are explicit guarded operations only: the CLI does not rank or autonomously plan, and Microsoft 365 evidence remains in the host's existing tools.
 
 The CLI reports its supported discovery, context, read, Notes, Task-status, and Subtask progress operations through `glasswork capabilities --json`. Its capability manifest also lists planning evidence, guarded My Day updates, Task creation/metadata/link/reconciliation, and Notes operations supported by the installed version. Every existing-resource write requires its observed Resource Revision and a unique mutation ID; see the packaged workflow guides before using them. The CLI does not claim support for other MCP operations or lifecycle workflows.
+
+See [the CLI and workflow guide](docs/agent-cli.md) for runtime prerequisites, Vault targeting, install/update and discovery steps, MCP-only retrieval, rejection/recovery rules, and qualification evidence. Run `pwsh -NoProfile -File scripts\Invoke-CliPackageQualification.ps1` to pack and install the tool into an isolated repository-owned `.artifacts` location and verify versioned guides, command references, and skill entry points.
 
 | Tool | Purpose |
 | --- | --- |

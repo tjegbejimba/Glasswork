@@ -2,24 +2,53 @@
 
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = "Medium")]
 param(
-    [string]$Destination = (Join-Path $HOME ".agents\skills\glasswork"),
-    [switch]$Force
+    [string]$Destination = (Join-Path (Join-Path (Join-Path $HOME ".agents") "skills") "glasswork"),
+    [switch]$Force,
+    [switch]$IncludeCompatibility
 )
 
 $ErrorActionPreference = "Stop"
-$source = Join-Path (Split-Path $PSScriptRoot -Parent) ".github\skills\glasswork\SKILL.md"
+$repoRoot = Split-Path $PSScriptRoot -Parent
 $targetDirectory = [IO.Path]::GetFullPath($Destination)
-$target = Join-Path $targetDirectory "SKILL.md"
+$entries = [System.Collections.Generic.List[object]]::new()
+$entries.Add([pscustomobject]@{
+    Name = "glasswork"
+    Source = Join-Path (Join-Path (Join-Path (Join-Path $repoRoot ".github") "skills") "glasswork") "SKILL.md"
+    TargetDirectory = $targetDirectory
+    Target = Join-Path $targetDirectory "SKILL.md"
+})
 
-if (-not (Test-Path $source -PathType Leaf)) {
-    throw "Canonical Glasswork skill was not found at '$source'."
-}
-if ((Test-Path $target -PathType Leaf) -and -not $Force) {
-    throw "A Glasswork skill already exists at '$target'. Pass -Force to update it deliberately."
+if ($IncludeCompatibility) {
+    $skillsDirectory = Split-Path $targetDirectory -Parent
+    foreach ($name in @(
+        "glasswork-start-work",
+        "glasswork-resume",
+        "glasswork-wrap-up",
+        "plan-my-day",
+        "glasswork-import-sprint"
+    )) {
+        $entries.Add([pscustomobject]@{
+            Name = $name
+            Source = Join-Path (Join-Path (Join-Path $repoRoot "skills") $name) "SKILL.md"
+            TargetDirectory = Join-Path $skillsDirectory $name
+            Target = Join-Path (Join-Path $skillsDirectory $name) "SKILL.md"
+        })
+    }
 }
 
-if ($PSCmdlet.ShouldProcess($target, "Install the repository-owned Glasswork skill")) {
-    New-Item -ItemType Directory -Force -Path $targetDirectory | Out-Null
-    Copy-Item -LiteralPath $source -Destination $target -Force
-    Write-Output "Installed Glasswork skill at '$target'. It routes to guidance supplied by the installed CLI or MCP server."
+foreach ($entry in $entries) {
+    if (-not (Test-Path $entry.Source -PathType Leaf)) {
+        throw "Repository-owned skill '$($entry.Name)' was not found at '$($entry.Source)'."
+    }
+    if ((Test-Path $entry.Target -PathType Leaf) -and -not $Force) {
+        throw "A Glasswork skill already exists at '$($entry.Target)'. Pass -Force to update it deliberately."
+    }
+}
+
+foreach ($entry in $entries) {
+    if ($PSCmdlet.ShouldProcess($entry.Target, "Install repository-owned '$($entry.Name)' skill")) {
+        New-Item -ItemType Directory -Force -Path $entry.TargetDirectory | Out-Null
+        Copy-Item -LiteralPath $entry.Source -Destination $entry.Target -Force
+        Write-Output "Installed Glasswork skill at '$($entry.Target)'. It routes to guidance supplied by the installed CLI or MCP server."
+    }
 }
