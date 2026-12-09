@@ -1,3 +1,4 @@
+using System.Globalization;
 using Glasswork.Core.Models;
 using Glasswork.Core.Services;
 
@@ -13,7 +14,11 @@ public class ManagedTaskOperationsTests
     [TestInitialize]
     public void Setup()
     {
-        _vaultPath = Path.Combine(Path.GetTempPath(), "glasswork-task-operations-" + Guid.NewGuid().ToString("N"));
+        _vaultPath = Path.Combine(
+            FindRepositoryRoot(),
+            ".artifacts",
+            "test-vaults",
+            "glasswork-task-operations-" + Guid.NewGuid().ToString("N"));
         _vault = new VaultService(_vaultPath);
         _operations = new ManagedTaskOperations(
             _vault,
@@ -25,6 +30,17 @@ public class ManagedTaskOperationsTests
     {
         if (Directory.Exists(_vaultPath))
             Directory.Delete(_vaultPath, recursive: true);
+    }
+
+    private static string FindRepositoryRoot()
+    {
+        for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "Glasswork.slnx")))
+                return directory.FullName;
+        }
+
+        throw new DirectoryNotFoundException("Could not locate the Glasswork repository root.");
     }
 
     [TestMethod]
@@ -72,7 +88,7 @@ public class ManagedTaskOperationsTests
             Array.Empty<string>());
 
         var updated = _operations.ReadTask("notes-task")!;
-        Assert.AreEqual("applied", result.Mutation.Outcome);
+        Assert.AreEqual("applied", result.Mutation.Outcome, result.Mutation.Error);
         Assert.AreEqual("Existing Notes\n\nAppended Notes", updated.Notes);
         Assert.AreEqual("Stable Description", updated.Description);
         Assert.AreEqual("Unrelated Subtask", updated.Subtasks.Single().Text);
@@ -368,4 +384,94 @@ public class ManagedTaskOperationsTests
         Assert.AreEqual("in_progress", updatedSubtask.Status);
         Assert.IsFalse(updatedSubtask.Metadata.ContainsKey("blocker"));
     }
+    [TestMethod]
+    public void SetMyDay_ConditionallyUpdatesOnlyTheDateAndPreservesTaskContent()
+    {
+        _vault.Save(new GlassworkTask
+        {
+            Id = "planning-pin",
+            Title = "Planning pin",
+            Description = "Stable framing",
+            Notes = "Keep this note",
+            Status = GlassworkTask.Statuses.Blocked,
+            BlockedReason = "Waiting for review",
+            BlockedAt = new DateTimeOffset(2030, 5, 1, 0, 0, 0, TimeSpan.Zero),
+            BlockedFromStatus = GlassworkTask.Statuses.Todo,
+            BlockedMetadataState = BlockedMetadataState.Valid,
+            Due = new DateTime(2030, 5, 6),
+            Subtasks = [new SubTask { Text = "Unrelated step" }],
+        });
+        var observed = _operations.ReadTask("planning-pin")!;
+
+        var result = _operations.SetMyDay(
+            observed,
+            "planning-pin-write",
+            observed.ResourceRevision,
+            new DateTime(2030, 5, 8));
+
+        var updated = _operations.ReadTask("planning-pin")!;
+        Assert.AreEqual("applied", result.Mutation.Outcome);
+        Assert.AreEqual(new DateTime(2030, 5, 8), updated.MyDay);
+        Assert.AreEqual("Stable framing", updated.Description);
+        Assert.AreEqual("Keep this note", updated.Notes);
+        Assert.AreEqual(GlassworkTask.Statuses.Blocked, updated.Status);
+        Assert.AreEqual("Waiting for review", updated.BlockedReason);
+        Assert.AreEqual(new DateTime(2030, 5, 6), updated.Due);
+        Assert.AreEqual("Unrelated step", updated.Subtasks.Single().Text);
+    }
+
+    [TestMethod]
+    public void SetMyDay_UsesInvariantDateFormatting()
+    {
+        _vault.Save(new GlassworkTask { Id = "culture-pin", Title = "Culture pin" });
+        var observed = _operations.ReadTask("culture-pin")!;
+        var originalCulture = CultureInfo.CurrentCulture;
+        string? outcome = null;
+        DateTime? updatedDate = null;
+
+        try
+        {
+            CultureInfo.CurrentCulture = new CultureInfo("ar-SA");
+            var result = _operations.SetMyDay(
+                observed,
+                "culture-pin-write",
+                observed.ResourceRevision,
+                new DateTime(2030, 5, 8));
+            outcome = result.Mutation.Outcome;
+            updatedDate = _operations.ReadTask("culture-pin")!.MyDay;
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = originalCulture;
+        }
+
+        Assert.AreEqual("applied", outcome);
+        Assert.AreEqual("2030-05-08", updatedDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+    }
+
+    [TestMethod]
+    public void SetMyDay_RejectsStaleRevisionWithoutChangingTheNewerTask()
+    {
+        _vault.Save(new GlassworkTask
+        {
+            Id = "stale-pin",
+            Title = "Stale pin",
+            Notes = "Original note",
+        });
+        var observed = _operations.ReadTask("stale-pin")!;
+        var newer = _operations.ReadTask("stale-pin")!;
+        newer.Notes = "Newer note";
+        _vault.Save(newer);
+
+        var result = _operations.SetMyDay(
+            observed,
+            "stale-pin-write",
+            observed.ResourceRevision,
+            new DateTime(2030, 5, 8));
+
+        Assert.AreEqual("conflict", result.Mutation.Outcome);
+        Assert.IsNull(_operations.ReadTask("stale-pin")!.MyDay);
+        Assert.AreEqual("Newer note", _operations.ReadTask("stale-pin")!.Notes);
+    }
+
 }

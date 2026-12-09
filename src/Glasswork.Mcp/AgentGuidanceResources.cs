@@ -26,4 +26,14 @@ public sealed class AgentGuidanceResources
     [Description("Version-matched instructions for Task discovery, context, and guarded start/resume progress operations.")]
     public static string TaskStartResume() =>
         AgentGuideCatalog.Read("task-start-resume")!;
+
+    [McpServerResource(UriTemplate = "glasswork://guidance/sprint-import", Name = "Import and reconcile a sprint", MimeType = "text/markdown")]
+    [Description("Version-matched instructions for guarded Task operations used by the sprint-import workflow.")]
+    public static string SprintImport() =>
+        AgentGuideCatalog.Read("sprint-import")!;
+
+    [McpServerResource(UriTemplate = "glasswork://guidance/plan-my-day", Name = "Plan My Day", MimeType = "text/markdown")]
+    [Description("Version-matched planning workflow using bounded Task evidence and guarded My Day operations.")]
+    public static string PlanMyDay() =>
+        AgentGuideCatalog.Read("plan-my-day")!;
 }

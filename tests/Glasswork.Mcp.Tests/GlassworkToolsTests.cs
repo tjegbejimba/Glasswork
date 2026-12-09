@@ -42,7 +42,11 @@ public class GlassworkToolsTests
     [TestInitialize]
     public void Setup()
     {
-        _vaultDir = Path.Combine(Path.GetTempPath(), "glasswork-mcp-tools-tests", Guid.NewGuid().ToString("N"));
+        _vaultDir = Path.Combine(
+            FindRepositoryRoot(),
+            ".artifacts",
+            "test-vaults",
+            "glasswork-mcp-tools-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_vaultDir);
         _tools = new GlassworkTools(new VaultContext(_vaultDir));
         _vault = new VaultService(Path.Combine(_vaultDir, "wiki", "todo"));
@@ -53,6 +57,17 @@ public class GlassworkToolsTests
     {
         if (Directory.Exists(_vaultDir))
             Directory.Delete(_vaultDir, recursive: true);
+    }
+
+    private static string FindRepositoryRoot()
+    {
+        for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "Glasswork.slnx")))
+                return directory.FullName;
+        }
+
+        throw new DirectoryNotFoundException("Could not locate the Glasswork repository root.");
     }
 
     // ───────────────────────────── add_task ─────────────────────────────

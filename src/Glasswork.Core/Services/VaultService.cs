@@ -174,6 +174,44 @@ public class VaultService
     public List<GlassworkTask> LoadAll() =>
         ReadAllSnapshot(tasks => tasks.ToList());
 
+    public List<ManagedTaskDiscoveryEntry> LoadAllForDiscovery()
+    {
+        RunManagedRecovery();
+        using var lease = VaultScopedCoordinator.EnterShared(_vaultPath);
+        var result = new List<ManagedTaskDiscoveryEntry>();
+        var directories = new[] { _vaultPath, Path.Combine(_vaultPath, "done") };
+
+        foreach (var directory in directories)
+        {
+            if (!Directory.Exists(directory))
+                continue;
+
+            foreach (var file in Directory.EnumerateFiles(directory, "*.md", SearchOption.TopDirectoryOnly))
+            {
+                if (Path.GetFileName(file).StartsWith('_'))
+                    continue;
+
+                try
+                {
+                    NotifyBeforeTaskFileRead(file);
+                    var bytes = File.ReadAllBytes(file);
+                    var task = _parser.Parse(Encoding.UTF8.GetString(bytes));
+                    task.ResourceRevision = ResourceMutationService.Revision(bytes);
+                    _lastReadBytes[task.Id] = bytes.ToArray();
+                    var relativePath = Path.GetRelativePath(_vaultPath, file)
+                        .Replace(Path.DirectorySeparatorChar, '/');
+                    result.Add(new ManagedTaskDiscoveryEntry(relativePath, task));
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"Failed to parse {file}: {ex.Message}");
+                }
+            }
+        }
+
+        return result;
+    }
+
     /// <summary>
     /// Builds a result from one managed Task snapshot while its shared Vault
     /// lease is still held. Internal adapters use this to sample adjunct Vault

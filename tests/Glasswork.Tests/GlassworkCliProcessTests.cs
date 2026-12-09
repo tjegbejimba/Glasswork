@@ -50,14 +50,34 @@ public sealed class GlassworkCliProcessTests
             new[]
             {
                 "task.context.read", "task.list", "task.notes.update", "task.read", "task.search",
-                "task.status.update", "subtask.create", "subtask.status.update", "vault.resolve"
+                "task.status.update", "subtask.create", "subtask.status.update",
+                "backlog.list", "my-day.list", "overdue.list", "task.query",
+                "task.create", "task.link.add", "task.ado.reconcile",
+                "task.my-day.set", "task.my-day.toggle", "task.update", "vault.resolve"
             },
             supported);
+        var guarantees = document.RootElement.GetProperty("managedWriteGuarantees")
+            .EnumerateArray()
+            .Select(guarantee => guarantee.GetString())
+            .ToArray();
+        CollectionAssert.IsSubsetOf(
+            new[]
+            {
+                "resource_revisions",
+                "client_mutation_ids",
+                "creation_if_absent",
+                "guarded_updates",
+                "idempotent_replay",
+                "self_write_tracking",
+                "authoritative_ado_reconciliation",
+            },
+            guarantees);
 
         var guide = await RunCliAsync("guide", "bootstrap");
         Assert.AreEqual(0, guide.ExitCode, guide.StandardError);
         StringAssert.Contains(guide.StandardOutput, "Prefer the installed `glasswork` CLI");
         StringAssert.Contains(guide.StandardOutput, "glasswork task read");
+        StringAssert.Contains(guide.StandardOutput, "glasswork guide sprint-import");
         Assert.AreEqual(string.Empty, guide.StandardError);
 
         var startResumeGuide = await RunCliAsync("guide", "task-start-resume");
@@ -65,12 +85,33 @@ public sealed class GlassworkCliProcessTests
         StringAssert.Contains(startResumeGuide.StandardOutput, "glasswork task context");
         StringAssert.Contains(startResumeGuide.StandardOutput, "Resource Revision");
         StringAssert.Contains(startResumeGuide.StandardOutput, "Resuming does not recreate completed Subtasks");
+        var sprintGuide = await RunCliAsync("guide", "sprint-import");
+        Assert.AreEqual(0, sprintGuide.ExitCode, sprintGuide.StandardError);
+        StringAssert.Contains(sprintGuide.StandardOutput, "primary ADO identity");
+        StringAssert.Contains(sprintGuide.StandardOutput, "resource_revision");
+        StringAssert.Contains(sprintGuide.StandardOutput, "AUTHORIZED_AUTONOMOUS_RECONCILIATION");
+        StringAssert.Contains(sprintGuide.StandardOutput, "repeat imports");
+        Assert.IsFalse(sprintGuide.StandardOutput.Contains("edit the frontmatter", StringComparison.OrdinalIgnoreCase));
+        Assert.AreEqual(string.Empty, sprintGuide.StandardError);
+
+        var compatibilitySkill = File.ReadAllText(Path.Combine(
+            FindRepositoryRoot(),
+            "skills",
+            "glasswork-import-sprint",
+            "SKILL.md"));
+        StringAssert.Contains(compatibilitySkill, "glasswork guide sprint-import");
+        StringAssert.Contains(compatibilitySkill, "glasswork://guidance/sprint-import");
+        Assert.IsFalse(compatibilitySkill.Contains("Promotions to done", StringComparison.Ordinal));
+        Assert.IsFalse(compatibilitySkill.Contains("in-place frontmatter edit", StringComparison.Ordinal));
 
         var manifest = await RunCliAsync("guide", "manifest");
         Assert.AreEqual(0, manifest.ExitCode, manifest.StandardError);
         using var manifestDocument = JsonDocument.Parse(manifest.StandardOutput);
         Assert.AreEqual("glasswork-cli", manifestDocument.RootElement.GetProperty("provider").GetString());
         Assert.AreEqual(version.StandardOutput.Trim(), manifestDocument.RootElement.GetProperty("version").GetString());
+        StringAssert.Contains(manifestDocument.RootElement.GetProperty("guides").ToString(), "task-start-resume");
+        StringAssert.Contains(manifestDocument.RootElement.GetProperty("guides").ToString(), "sprint-import");
+        StringAssert.Contains(manifestDocument.RootElement.GetProperty("guides").ToString(), "plan-my-day");
     }
 
     [TestMethod]
@@ -98,7 +139,7 @@ public sealed class GlassworkCliProcessTests
         var vaultRoot = CreateVaultWithTask();
         var result = await RunCliAsync("task", "read", "process-task", "--vault", vaultRoot, "--json");
 
-        Assert.AreEqual(0, result.ExitCode, result.StandardError);
+        Assert.AreEqual(0, result.ExitCode, result.StandardError + result.StandardOutput);
         Assert.AreEqual(string.Empty, result.StandardError);
         using var document = JsonDocument.Parse(result.StandardOutput);
         var root = document.RootElement;
@@ -174,9 +215,62 @@ public sealed class GlassworkCliProcessTests
     }
 
     [TestMethod]
-    public async Task TaskDiscoveryListsActiveTasksAndSearchesPriorProgress()
+    public async Task TaskDiscoveryReturnsEveryTaskIncludingDoneAndCancelledWithPrimaryLinks()
     {
-        var vaultRoot = Path.Combine(_sandbox, "discovery");
+        var vaultRoot = CreateVault("discovery", "Active item");
+        var vault = new VaultService(Path.Combine(vaultRoot, "wiki", "todo"));
+        vault.Save(new GlassworkTask
+        {
+            Id = "done-item",
+            Title = "Done item",
+            Status = GlassworkTask.Statuses.Done,
+            Links = [new TaskLink { Type = TaskLink.Types.Ado, Value = "https://dev.azure.com/org/project/_workitems/edit/42" }],
+        });
+        var doneDirectory = Path.Combine(vaultRoot, "wiki", "todo", "done");
+        Directory.CreateDirectory(doneDirectory);
+        File.Move(
+            Path.Combine(vaultRoot, "wiki", "todo", "done-item.md"),
+            Path.Combine(doneDirectory, "done-item.md"));
+        vault.Save(new GlassworkTask
+        {
+            Id = "cancelled-item",
+            Title = "Cancelled item",
+            Status = GlassworkTask.Statuses.Cancelled,
+            CancellationReason = "No longer needed",
+        });
+        vault.Save(new GlassworkTask
+        {
+            Id = "legacy-import",
+            Title = "Legacy imported item",
+            Description = "ADO 99 — https://dev.azure.com/org/project/_workitems/edit/99",
+        });
+
+        var result = await RunCliAsync("task", "list", "--vault", vaultRoot, "--json");
+
+        Assert.AreEqual(0, result.ExitCode, result.StandardError);
+        Assert.AreEqual(string.Empty, result.StandardError);
+        using var document = JsonDocument.Parse(result.StandardOutput);
+        Assert.AreEqual(Path.GetFullPath(vaultRoot), document.RootElement.GetProperty("vault").GetString());
+        var tasks = document.RootElement.GetProperty("tasks").EnumerateArray().ToArray();
+        CollectionAssert.AreEquivalent(
+            new[] { "process-task", "done-item", "cancelled-item", "legacy-import" },
+            tasks.Select(task => task.GetProperty("id").GetString()).ToArray());
+        var done = tasks.Single(task => task.GetProperty("id").GetString() == "done-item");
+        Assert.AreEqual(GlassworkTask.Statuses.Done, done.GetProperty("status").GetString());
+        Assert.AreEqual("wiki/todo/done/done-item.md", done.GetProperty("path").GetString());
+        Assert.AreEqual(
+            "https://dev.azure.com/org/project/_workitems/edit/42",
+            done.GetProperty("links")[0].GetProperty("value").GetString());
+        Assert.IsFalse(string.IsNullOrWhiteSpace(done.GetProperty("resourceRevision").GetString()));
+        var legacy = tasks.Single(task => task.GetProperty("id").GetString() == "legacy-import");
+        Assert.AreEqual("Resolved", legacy.GetProperty("primaryAdoIdStatus").GetString());
+        Assert.AreEqual(99, legacy.GetProperty("primaryAdoId").GetInt32());
+    }
+
+    [TestMethod]
+    public async Task TaskDiscoverySearchesPriorProgress()
+    {
+        var vaultRoot = Path.Combine(_sandbox, "search-discovery");
         var taskDirectory = Path.Combine(vaultRoot, "wiki", "todo");
         Directory.CreateDirectory(taskDirectory);
         var vault = new VaultService(taskDirectory);
@@ -188,18 +282,8 @@ public sealed class GlassworkCliProcessTests
             Notes = "Investigate the glacier pipeline",
             Subtasks = [new SubTask { Text = "Check glacier telemetry" }],
         });
-        vault.Save(new GlassworkTask
-        {
-            Id = "finished-task",
-            Title = "Finished task",
-            Status = GlassworkTask.Statuses.Done,
-        });
-        vault.Save(new GlassworkTask
-        {
-            Id = "cancelled-task",
-            Title = "Cancelled task",
-            Status = GlassworkTask.Statuses.Cancelled,
-        });
+        vault.Save(new GlassworkTask { Id = "finished-task", Title = "Finished task", Status = GlassworkTask.Statuses.Done });
+        vault.Save(new GlassworkTask { Id = "cancelled-task", Title = "Cancelled task", Status = GlassworkTask.Statuses.Cancelled });
 
         var listed = await RunCliAsync("task", "list", "--vault", vaultRoot, "--json");
         var searched = await RunCliAsync("task", "search", "glacier", "--vault", vaultRoot, "--json");
@@ -207,7 +291,7 @@ public sealed class GlassworkCliProcessTests
         Assert.AreEqual(0, listed.ExitCode, listed.StandardError);
         using var listDocument = JsonDocument.Parse(listed.StandardOutput);
         CollectionAssert.AreEquivalent(
-            new[] { "searchable-task", "finished-task" },
+            new[] { "searchable-task", "finished-task", "cancelled-task" },
             listDocument.RootElement.GetProperty("tasks").EnumerateArray()
                 .Select(task => task.GetProperty("id").GetString()).ToArray());
 
@@ -219,6 +303,361 @@ public sealed class GlassworkCliProcessTests
             hit.GetProperty("matchedIn").EnumerateArray().Select(value => value.GetString()).ToArray(),
             "notes");
         StringAssert.Contains(hit.GetProperty("snippet").GetString()!, "glacier");
+    }
+
+    [TestMethod]
+    public async Task GuardedCreateUsesStableTaskIdAndExactReplayDoesNotDuplicateImport()
+    {
+        var vaultRoot = CreateVault("create", "Existing task");
+        var fields = JsonSerializer.Serialize(new
+        {
+            title = "Imported PBI",
+            status = "todo",
+            priority = "medium",
+            type = "pbi",
+            due_date = "2026-09-10",
+            notes = "Imported from ADO sprint pull.",
+            links = new[]
+            {
+                new
+                {
+                    type = "ado",
+                    value = "https://dev.azure.com/org/project/_workitems/edit/42",
+                    label = "ADO 42",
+                },
+            },
+        });
+        var command = new[]
+        {
+            "task", "create", "imported-pbi",
+            "--fields-json", fields,
+            "--if-absent",
+            "--mutation-id", "cli-import-42",
+            "--vault", vaultRoot,
+            "--json",
+        };
+
+        var first = await RunCliAsync(command);
+        var replay = await RunCliAsync(command);
+
+        Assert.AreEqual(0, first.ExitCode, first.StandardError);
+        Assert.AreEqual(0, replay.ExitCode, replay.StandardError);
+        Assert.AreEqual(string.Empty, first.StandardError);
+        using var firstDocument = JsonDocument.Parse(first.StandardOutput);
+        using var replayDocument = JsonDocument.Parse(replay.StandardOutput);
+        Assert.AreEqual(Path.GetFullPath(vaultRoot), firstDocument.RootElement.GetProperty("vault").GetString());
+        Assert.AreEqual("applied", firstDocument.RootElement.GetProperty("mutation").GetProperty("outcome").GetString());
+        Assert.IsTrue(replayDocument.RootElement.GetProperty("mutation").GetProperty("replayed").GetBoolean());
+        var task = new VaultService(Path.Combine(vaultRoot, "wiki", "todo")).Load("imported-pbi")!;
+        Assert.AreEqual("pbi", task.Type);
+        Assert.AreEqual("2026-09-10", task.Due!.Value.ToString("yyyy-MM-dd"));
+        Assert.AreEqual("Imported from ADO sprint pull.", task.Notes);
+        Assert.AreEqual(1, task.Links.Count(link => link.Type == TaskLink.Types.Ado));
+
+        var collision = await RunCliAsync(
+            "task", "create", "imported-pbi",
+            "--fields-json", fields,
+            "--if-absent",
+            "--mutation-id", "cli-import-42-new-attempt",
+            "--vault", vaultRoot,
+            "--json");
+        Assert.AreEqual(5, collision.ExitCode);
+        using var collisionDocument = JsonDocument.Parse(collision.StandardOutput);
+        Assert.AreEqual("conflict", collisionDocument.RootElement.GetProperty("error").GetProperty("code").GetString());
+        Assert.AreEqual("Imported PBI", task.Title);
+    }
+
+    [TestMethod]
+    public async Task GuardedCreateRejectsIdCollisionWithArchivedTask()
+    {
+        var vaultRoot = CreateVault("archived-collision", "Placeholder");
+        var vault = new VaultService(Path.Combine(vaultRoot, "wiki", "todo"));
+        vault.Save(new GlassworkTask { Id = "stable-id", Title = "Archived owner", Status = GlassworkTask.Statuses.Done });
+        var doneDirectory = Path.Combine(vaultRoot, "wiki", "todo", "done");
+        Directory.CreateDirectory(doneDirectory);
+        File.Move(
+            Path.Combine(vaultRoot, "wiki", "todo", "stable-id.md"),
+            Path.Combine(doneDirectory, "stable-id.md"));
+
+        var create = await RunCliAsync(
+            "task", "create", "stable-id",
+            "--fields-json", "{\"title\":\"Unrelated new task\"}",
+            "--if-absent",
+            "--mutation-id", "cli-archived-collision",
+            "--vault", vaultRoot,
+            "--json");
+
+        Assert.AreEqual(5, create.ExitCode);
+        using var document = JsonDocument.Parse(create.StandardOutput);
+        Assert.AreEqual("conflict", document.RootElement.GetProperty("error").GetProperty("code").GetString());
+        Assert.IsFalse(File.Exists(Path.Combine(vaultRoot, "wiki", "todo", "stable-id.md")));
+        Assert.AreEqual("Archived owner", new VaultService(doneDirectory).Load("stable-id")?.Title);
+        var discovered = await RunCliAsync("task", "list", "--vault", vaultRoot, "--json");
+        using var discoveredDocument = JsonDocument.Parse(discovered.StandardOutput);
+        Assert.AreEqual(
+            1,
+            discoveredDocument.RootElement.GetProperty("tasks").EnumerateArray()
+                .Count(task => task.GetProperty("id").GetString() == "stable-id"));
+    }
+
+    [TestMethod]
+    public async Task FreshAndRepeatedImportKeepsOneTaskProvenanceAndPrimaryAdoLink()
+    {
+        var vaultRoot = CreateVault("repeat-import", "Unrelated task");
+        const string adoUrl = "https://dev.azure.com/org/project/_workitems/edit/42";
+        const string provenance = "### 2026-09-01\nImported from ADO sprint pull (sprint 2Wk23).";
+        var fields = JsonSerializer.Serialize(new
+        {
+            title = "Imported bug",
+            status = "todo",
+            priority = "medium",
+            type = "bug",
+            due_date = "2026-09-10",
+            parent_task_id = "parent-41",
+            notes = provenance,
+            links = new[] { new { type = "ado", value = adoUrl, label = "ADO 42" } },
+        });
+
+        var created = await RunCliAsync(
+            "task", "create", "imported-bug",
+            "--fields-json", fields,
+            "--if-absent",
+            "--mutation-id", "fresh-import-42",
+            "--vault", vaultRoot,
+            "--json");
+        Assert.AreEqual(0, created.ExitCode, created.StandardError);
+
+        var discovery = await RunCliAsync("task", "list", "--vault", vaultRoot, "--json");
+        Assert.AreEqual(0, discovery.ExitCode, discovery.StandardError);
+        using var discoveryDocument = JsonDocument.Parse(discovery.StandardOutput);
+        var matchingTasks = discoveryDocument.RootElement.GetProperty("tasks")
+            .EnumerateArray()
+            .Where(task => task.GetProperty("primaryAdoIdStatus").GetString() == "Resolved"
+                && task.GetProperty("primaryAdoId").GetInt32() == 42)
+            .ToArray();
+        Assert.HasCount(1, matchingTasks);
+        var currentRevision = matchingTasks[0].GetProperty("resourceRevision").GetString();
+        Assert.IsFalse(string.IsNullOrWhiteSpace(currentRevision));
+
+        var repeatedLink = await RunCliAsync(
+            "task", "link-add", "imported-bug",
+            "--link-type", "ado",
+            "--link-value", adoUrl,
+            "--label", "ADO 42",
+            "--if-revision", currentRevision!,
+            "--mutation-id", "repeat-import-link-42",
+            "--vault", vaultRoot,
+            "--json");
+        Assert.AreEqual(0, repeatedLink.ExitCode, repeatedLink.StandardError);
+        using var repeatedLinkDocument = JsonDocument.Parse(repeatedLink.StandardOutput);
+        Assert.AreEqual("no_op", repeatedLinkDocument.RootElement.GetProperty("mutation").GetProperty("outcome").GetString());
+
+        var storedTask = new VaultService(Path.Combine(vaultRoot, "wiki", "todo")).Load("imported-bug")!;
+        Assert.AreEqual("bug", storedTask.Type);
+        Assert.AreEqual("todo", storedTask.Status);
+        Assert.AreEqual("2026-09-10", storedTask.Due!.Value.ToString("yyyy-MM-dd"));
+        Assert.AreEqual("parent-41", storedTask.Parent);
+        Assert.AreEqual(provenance, storedTask.Notes);
+        Assert.AreEqual(1, storedTask.Links.Count(link => link.Type == TaskLink.Types.Ado));
+
+        var finalDiscovery = await RunCliAsync("task", "list", "--vault", vaultRoot, "--json");
+        Assert.AreEqual(0, finalDiscovery.ExitCode, finalDiscovery.StandardError);
+        using var finalDocument = JsonDocument.Parse(finalDiscovery.StandardOutput);
+        Assert.HasCount(2, finalDocument.RootElement.GetProperty("tasks").EnumerateArray());
+    }
+
+    [TestMethod]
+    public async Task GuardedMetadataUpdatePreservesNotesAndSetsTypeDateAndRelationships()
+    {
+        var vaultRoot = CreateVaultWithTask();
+        var vault = new VaultService(Path.Combine(vaultRoot, "wiki", "todo"));
+        vault.Save(new GlassworkTask { Id = "parent-task", Title = "Parent task" });
+        vault.Save(new GlassworkTask { Id = "blocked-task", Title = "Blocking task" });
+        var read = await RunCliAsync("task", "read", "process-task", "--vault", vaultRoot, "--json");
+        using var readDocument = JsonDocument.Parse(read.StandardOutput);
+        var revision = readDocument.RootElement.GetProperty("task").GetProperty("resourceRevision").GetString()!;
+        var fields = JsonSerializer.Serialize(new
+        {
+            type = "bug",
+            due_date = "2026-09-10",
+            parent_task_id = "parent-task",
+            blocked_by = new[] { "blocked-task" },
+        });
+
+        var result = await RunCliAsync(
+            "task", "update", "process-task",
+            "--fields-json", fields,
+            "--if-revision", revision,
+            "--mutation-id", "cli-metadata-1",
+            "--vault", vaultRoot,
+            "--json");
+
+        Assert.AreEqual(0, result.ExitCode, result.StandardError + result.StandardOutput);
+        using var document = JsonDocument.Parse(result.StandardOutput);
+        Assert.AreEqual("applied", document.RootElement.GetProperty("mutation").GetProperty("outcome").GetString());
+        var updated = vault.Load("process-task")!;
+        Assert.AreEqual("bug", updated.Type);
+        Assert.AreEqual("2026-09-10", updated.Due!.Value.ToString("yyyy-MM-dd"));
+        Assert.AreEqual("parent-task", updated.Parent);
+        CollectionAssert.AreEqual(new[] { "blocked-task" }, updated.BlockedBy);
+        Assert.AreEqual("Existing Notes", updated.Notes);
+        Assert.AreEqual("Stable Description", updated.Description);
+    }
+
+    [TestMethod]
+    public async Task GuardedMetadataUpdateProtectsDoneTasksAndReplaysCompletionExactly()
+    {
+        var vaultRoot = CreateVaultWithTask();
+        var vault = new VaultService(Path.Combine(vaultRoot, "wiki", "todo"));
+        vault.Save(new GlassworkTask
+        {
+            Id = "done-task",
+            Title = "Completed task",
+            Status = GlassworkTask.Statuses.Done,
+            CompletedAt = DateTime.Today,
+        });
+
+        var doneRead = await RunCliAsync("task", "read", "done-task", "--vault", vaultRoot, "--json");
+        using var doneReadDocument = JsonDocument.Parse(doneRead.StandardOutput);
+        var doneRevision = doneReadDocument.RootElement.GetProperty("task").GetProperty("resourceRevision").GetString()!;
+        var protectedUpdate = await RunCliAsync(
+            "task", "update", "done-task",
+            "--fields-json", "{\"due_date\":\"2026-09-10\"}",
+            "--if-revision", doneRevision,
+            "--mutation-id", "done-task-protected-update",
+            "--vault", vaultRoot,
+            "--json");
+
+        Assert.AreEqual(3, protectedUpdate.ExitCode);
+        using var protectedDocument = JsonDocument.Parse(protectedUpdate.StandardOutput);
+        Assert.AreEqual("validation_error", protectedDocument.RootElement.GetProperty("mutation").GetProperty("outcome").GetString());
+        Assert.IsNull(vault.Load("done-task")!.Due);
+
+        var activeRead = await RunCliAsync("task", "read", "process-task", "--vault", vaultRoot, "--json");
+        using var activeReadDocument = JsonDocument.Parse(activeRead.StandardOutput);
+        var activeRevision = activeReadDocument.RootElement.GetProperty("task").GetProperty("resourceRevision").GetString()!;
+        var completionCommand = new[]
+        {
+            "task", "update", "process-task",
+            "--fields-json", "{\"status\":\"done\"}",
+            "--if-revision", activeRevision,
+            "--mutation-id", "complete-process-task",
+            "--vault", vaultRoot,
+            "--json",
+        };
+        var completion = await RunCliAsync(completionCommand);
+        var replay = await RunCliAsync(completionCommand);
+
+        Assert.AreEqual(0, completion.ExitCode, completion.StandardError + completion.StandardOutput);
+        Assert.AreEqual(0, replay.ExitCode, replay.StandardError + replay.StandardOutput);
+        using var replayDocument = JsonDocument.Parse(replay.StandardOutput);
+        Assert.IsTrue(replayDocument.RootElement.GetProperty("mutation").GetProperty("replayed").GetBoolean());
+        Assert.AreEqual(GlassworkTask.Statuses.Done, vault.Load("process-task")!.Status);
+    }
+
+    [TestMethod]
+    public async Task GuardedPrimaryAdoLinkAddIsIdempotentAcrossRepeatedImport()
+    {
+        var vaultRoot = CreateVaultWithTask();
+        var firstRead = await RunCliAsync("task", "read", "process-task", "--vault", vaultRoot, "--json");
+        using var firstReadDocument = JsonDocument.Parse(firstRead.StandardOutput);
+        var firstRevision = firstReadDocument.RootElement.GetProperty("task").GetProperty("resourceRevision").GetString()!;
+        var linkValue = "https://dev.azure.com/org/project/_workitems/edit/42";
+
+        var first = await RunCliAsync(
+            "task", "link-add", "process-task",
+            "--link-type", "ado",
+            "--link-value", linkValue,
+            "--label", "ADO 42",
+            "--if-revision", firstRevision,
+            "--mutation-id", "cli-link-42-first",
+            "--vault", vaultRoot,
+            "--json");
+        var secondRead = await RunCliAsync("task", "read", "process-task", "--vault", vaultRoot, "--json");
+        using var secondReadDocument = JsonDocument.Parse(secondRead.StandardOutput);
+        var secondRevision = secondReadDocument.RootElement.GetProperty("task").GetProperty("resourceRevision").GetString()!;
+        var repeated = await RunCliAsync(
+            "task", "link-add", "process-task",
+            "--link-type", "ado",
+            "--link-value", linkValue,
+            "--label", "ADO 42",
+            "--if-revision", secondRevision,
+            "--mutation-id", "cli-link-42-repeat",
+            "--vault", vaultRoot,
+            "--json");
+
+        Assert.AreEqual(0, first.ExitCode, first.StandardError);
+        Assert.AreEqual(0, repeated.ExitCode, repeated.StandardError);
+        using var firstDocument = JsonDocument.Parse(first.StandardOutput);
+        using var repeatedDocument = JsonDocument.Parse(repeated.StandardOutput);
+        Assert.AreEqual("applied", firstDocument.RootElement.GetProperty("mutation").GetProperty("outcome").GetString());
+        Assert.AreEqual("no_op", repeatedDocument.RootElement.GetProperty("mutation").GetProperty("outcome").GetString());
+        var task = new VaultService(Path.Combine(vaultRoot, "wiki", "todo")).Load("process-task")!;
+        Assert.AreEqual(1, task.Links.Count(link => link.Type == TaskLink.Types.Ado));
+        Assert.AreEqual("Existing Notes", task.Notes);
+    }
+
+    [TestMethod]
+    public async Task AdoReconciliationRequiresMatchingPrimaryIdentityAndNeverCancelsDoneTask()
+    {
+        var vaultRoot = CreateVaultWithTask();
+        var vault = new VaultService(Path.Combine(vaultRoot, "wiki", "todo"));
+        var active = vault.Load("process-task")!;
+        active.Status = GlassworkTask.Statuses.InProgress;
+        active.Links = [new TaskLink { Type = TaskLink.Types.Ado, Value = "https://dev.azure.com/org/project/_workitems/edit/41" }];
+        active.Notes = "Related ADO 42 is only a mention, not this Task identity.";
+        active.RelatedLinks = [new RelatedLink { Slug = "ADO-42", DisplayName = "Related ADO 42" }];
+        vault.Save(active);
+        vault.Save(new GlassworkTask
+        {
+            Id = "done-task",
+            Title = "Already done",
+            Status = GlassworkTask.Statuses.Done,
+            Links = [new TaskLink { Type = TaskLink.Types.Ado, Value = "https://dev.azure.com/org/project/_workitems/edit/52" }],
+        });
+
+        var wrongIdentityRead = await RunCliAsync("task", "read", "process-task", "--vault", vaultRoot, "--json");
+        using var wrongReadDocument = JsonDocument.Parse(wrongIdentityRead.StandardOutput);
+        var wrongIdentityRevision = wrongReadDocument.RootElement.GetProperty("task").GetProperty("resourceRevision").GetString()!;
+        var wrongIdentity = await RunCliAsync(
+            "task", "reconcile-ado", "process-task",
+            "--ado-work-item-id", "42",
+            "--state", "Removed",
+            "--if-revision", wrongIdentityRevision,
+            "--mutation-id", "cli-wrong-ado-id",
+            "--vault", vaultRoot,
+            "--json");
+
+        Assert.AreEqual(3, wrongIdentity.ExitCode);
+        using var wrongIdentityDocument = JsonDocument.Parse(wrongIdentity.StandardOutput);
+        Assert.AreEqual("mutation_rejected", wrongIdentityDocument.RootElement.GetProperty("error").GetProperty("code").GetString());
+        Assert.AreEqual(GlassworkTask.Statuses.InProgress, vault.Load("process-task")!.Status);
+
+        var activeRevision = vault.Load("process-task")!.ResourceRevision!;
+        var removed = await RunCliAsync(
+            "task", "reconcile-ado", "process-task",
+            "--ado-work-item-id", "41",
+            "--state", "Removed",
+            "--if-revision", activeRevision,
+            "--mutation-id", "cli-matching-ado-id",
+            "--vault", vaultRoot,
+            "--json");
+        Assert.AreEqual(0, removed.ExitCode, removed.StandardError);
+        Assert.AreEqual(GlassworkTask.Statuses.Cancelled, vault.Load("process-task")!.Status);
+
+        var doneRevision = vault.Load("done-task")!.ResourceRevision!;
+        var done = await RunCliAsync(
+            "task", "reconcile-ado", "done-task",
+            "--ado-work-item-id", "52",
+            "--state", "Removed",
+            "--if-revision", doneRevision,
+            "--mutation-id", "cli-done-ado-id",
+            "--vault", vaultRoot,
+            "--json");
+        Assert.AreEqual(0, done.ExitCode, done.StandardError + done.StandardOutput);
+        using var doneDocument = JsonDocument.Parse(done.StandardOutput);
+        Assert.AreEqual("no_op", doneDocument.RootElement.GetProperty("mutation").GetProperty("outcome").GetString());
+       Assert.AreEqual(GlassworkTask.Statuses.Done, vault.Load("done-task")!.Status);
     }
 
     [TestMethod]

@@ -54,7 +54,7 @@ The app is intentionally single-user and agentic by design: the Vault remains th
 > [!NOTE]
 > Glasswork treats agents as first-class collaborators. Agents can read task context, add Artifacts, search prior work, and plan My Day without rewriting arbitrary task files directly.
 
-The companion [`glasswork-mcp`](src/Glasswork.Mcp/README.md) server exposes typed tools over stdio. The cross-platform `glasswork` .NET tool provides Task discovery, context reads, and guarded Task/Notes/Subtask progress operations; it uses the shared Core operation boundary and does not require the Windows app or an MCP process.
+The companion [`glasswork-mcp`](src/Glasswork.Mcp/README.md) server exposes typed tools over stdio. The cross-platform `glasswork` .NET tool provides bounded Task discovery, context and reads, guarded Notes and Task/Subtask progress operations, planning evidence, and guarded My Day changes. It uses shared Core operations and does not require the Windows app or an MCP process.
 
 Build and install the CLI package from a local feed:
 
@@ -64,11 +64,13 @@ dotnet tool install --tool-path .artifacts\tools --add-source .artifacts\package
 .artifacts\tools\glasswork.exe --help
 ```
 
-`glasswork --help`, `glasswork --version`, `glasswork capabilities`, and guide retrieval do not require a Vault. The installed CLI packages the canonical guides from [`guidance/cli/`](guidance/cli/); `glasswork guide manifest` reports the CLI version that supplies them. The MCP server exposes those same authored guides as read-only resources at `glasswork://guidance/manifest`, `glasswork://guidance/bootstrap`, `glasswork://guidance/task-read-update`, and `glasswork://guidance/task-start-resume`; its manifest identifies the MCP server version supplying them.
+`glasswork --help`, `glasswork --version`, `glasswork capabilities`, and guide retrieval do not require a Vault. The installed CLI packages the canonical guides from [`guidance/cli/`](guidance/cli/); `glasswork guide manifest` reports the CLI version that supplies them. The MCP server exposes those same authored guides as read-only resources at `glasswork://guidance/manifest`, `glasswork://guidance/bootstrap`, `glasswork://guidance/task-read-update`, `glasswork://guidance/task-start-resume`, `glasswork://guidance/sprint-import`, and `glasswork://guidance/plan-my-day`; its manifest identifies the MCP server version supplying them.
 
 The canonical thin `glasswork` skill is [`.github/skills/glasswork/SKILL.md`](.github/skills/glasswork/SKILL.md). Install or deliberately update a personal copy with `pwsh -File scripts\Install-GlassworkSkill.ps1`; existing copies are not overwritten unless `-Force` is supplied.
 
-The CLI reports its supported discovery, context, read, Notes, Task-status, and Subtask progress operations through `glasswork capabilities --json`. Every existing-resource write requires its observed Resource Revision and a unique mutation ID; see the packaged workflow guides before using them.
+The My Day planning guide is [`guidance/cli/plan-my-day.md`](guidance/cli/plan-my-day.md). The existing `plan-my-day` compatibility entry point in [`skills/plan-my-day/SKILL.md`](skills/plan-my-day/SKILL.md) routes to that version-matched guide. The CLI provides bounded `backlog list`, `my-day list`, `overdue list`, `task query`, and `task search` evidence operations. For an approved date-scoped pin, read the Task's Resource Revision and use `glasswork task my-day-set`; use `glasswork task my-day-toggle --in-my-day false` to clear its direct pin. These are explicit guarded operations only: the CLI does not rank or autonomously plan, and Microsoft 365 evidence remains in the host's existing tools.
+
+The CLI reports its supported discovery, context, read, Notes, Task-status, and Subtask progress operations through `glasswork capabilities --json`. Its capability manifest also lists planning evidence, guarded My Day updates, Task creation/metadata/link/reconciliation, and Notes operations supported by the installed version. Every existing-resource write requires its observed Resource Revision and a unique mutation ID; see the packaged workflow guides before using them. The CLI does not claim support for other MCP operations or lifecycle workflows.
 
 | Tool | Purpose |
 | --- | --- |
@@ -78,6 +80,7 @@ The CLI reports its supported discovery, context, read, Notes, Task-status, and 
 | `add_task` | Create a new Markdown-backed Task. |
 | `add_artifact` | Attach an agent-produced Markdown work-product to a Task. |
 | `set_my_day` | Direct-pin an existing Task into My Day for a date. |
+| `toggle_my_day` | Add or remove a direct My Day pin using the managed mutation boundary. |
 
 Artifacts follow a documented write protocol so the app never renders half-written files. See [`docs/agent-contract.md`](docs/agent-contract.md).
 
@@ -101,17 +104,17 @@ The domain model is documented in [`ARCHITECTURE.md`](ARCHITECTURE.md), canonica
 
 ## Feature status
 
-| Capability | App | MCP |
-| --- | :---: | :---: |
-| Obsidian Vault task storage | Yes | Yes |
-| My Day planning | Yes | `set_my_day` |
-| Backlog board | Yes | Read via `list_tasks` |
-| Task search | UI navigation | `search_tasks` |
-| Task detail context | Yes | `get_task` / `load_context` |
-| Agent Artifacts | Read-only surface | `add_artifact` |
-| Links and Backlinks | Yes | Included in context |
-| Work Log | Yes | Planned |
-| App self-update | Yes | N/A |
+| Capability | App | MCP | CLI |
+| --- | :---: | :---: | :---: |
+| Obsidian Vault task storage | Yes | Yes | Read and guarded updates |
+| My Day planning | Yes | `get_my_day`, `set_my_day`, `toggle_my_day` | Version-matched guide; bounded reads and guarded pins |
+| Backlog board | Yes | Read via `list_tasks` | Bounded Backlog query |
+| Task search | UI navigation | `search_tasks` | `task search` |
+| Task detail context | Yes | `get_task` / `load_context` | `task read` |
+| Agent Artifacts | Read-only surface | `add_artifact` | Not supported |
+| Links and Backlinks | Yes | Included in context | Task Links only |
+| Work Log | Yes | Planned | Not supported |
+| App self-update | Yes | N/A | N/A |
 
 ## Getting started
 
