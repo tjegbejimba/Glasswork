@@ -5,7 +5,7 @@ description: Plan the user's Glasswork My Day from Backlog tasks and bounded Mic
 
 # Plan My Day compatibility entry point
 
-Load the version-matched planning guide from the installed Glasswork component; this entry point contains no separate planning policy.
+Load the canonical `glasswork` skill, then retrieve the version-matched planning guide from the installed Glasswork component; this entry point contains no separate planning policy.
 
 - With shell access and the CLI installed, retrieve `glasswork guide plan-my-day`.
 - For an MCP-only host, read `glasswork://guidance/plan-my-day` from the connected Glasswork MCP server.

@@ -8,6 +8,7 @@ BundleArtifacts/
 Properties/PublishProfiles/
 launchSettings.json
 TestResults/
+.artifacts/
 .env
 
 # Local watchdog state
