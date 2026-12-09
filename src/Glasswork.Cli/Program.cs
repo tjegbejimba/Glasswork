@@ -51,6 +51,9 @@ internal static class GlassworkCli
                     "task.notes.update",
                     "task.context.read",
                     "task.status.update",
+                    "task.complete",
+                    "artifact.read",
+                    "artifact.create",
                     "subtask.create",
                     "subtask.status.update",
                     "vault.resolve",
@@ -135,6 +138,9 @@ internal static class GlassworkCli
         if (args.Length >= 3 && args[0] == "task" && args[1] == "status-update")
             return UpdateTaskStatus(args[2], args[3..]);
 
+        if (args.Length >= 3 && args[0] == "task" && args[1] == "complete")
+            return CompleteTask(args[2], args[3..]);
+
         if (args.Length >= 3 && args[0] == "task" && args[1] == "subtask-add")
             return AddSubtask(args[2], args[3..]);
 
@@ -146,6 +152,12 @@ internal static class GlassworkCli
 
         if (args.Length >= 3 && args[0] == "task" && args[1] == "my-day-toggle")
             return SetTaskMyDay(args[2], args[3..], toggle: true);
+
+        if (args.Length >= 4 && args[0] == "artifact" && args[1] == "get")
+            return ReadArtifact(args[2], args[3], args[4..]);
+
+        if (args.Length >= 4 && args[0] == "artifact" && args[1] == "add")
+            return AddArtifact(args[2], args[3], args[4..]);
 
         return Fail(
             "invalid_command",
@@ -174,6 +186,185 @@ internal static class GlassworkCli
             var operations = new ManagedTaskOperations(vault, new ResourceMutationService(target.TaskDirectory!, vault));
             var result = operations.UpdateTaskStatus(taskId, options.Value, options.MutationId, options.IfRevision);
             return WriteTaskMutationResult(taskId, result, target.VaultRoot!, options.Json);
+        }
+        catch (Exception exception)
+        {
+            return Fail("vault_error", exception.Message, 6, options.Json, target.VaultRoot);
+        }
+    }
+
+    private static int CompleteTask(string taskId, string[] args)
+    {
+        if (!TryParseArguments(args, allowAppend: false, out var options, out var error))
+            return Fail("invalid_command", error!, 2, args.Contains("--json"));
+        if (!IsValidTaskId(taskId))
+            return Fail("invalid_input", "Task ID must contain only letters, digits, and hyphens.", 3, options.Json);
+        if (options.Positional.Length > 0
+            || options.Value is not null
+            || options.FieldsJson is not null
+            || options.Mode is not null
+            || options.Append
+            || options.IfAbsent
+            || options.IfRevision is null
+            || options.MutationId is null)
+            return Fail("precondition_required", "--if-revision and --mutation-id are required.", 3, options.Json);
+
+        var target = ResolveTarget(options.Vault);
+        if (target.Error is not null)
+            return Fail(target.Error.Code, target.Error.Message, target.Error.ExitCode, options.Json);
+
+        try
+        {
+            var vault = new VaultService(target.TaskDirectory!);
+            var operations = new ManagedTaskOperations(vault, new ResourceMutationService(target.TaskDirectory!, vault));
+            var completion = operations.CompleteTask(taskId, options.MutationId, options.IfRevision);
+            var mutation = completion.Mutation;
+            var path = completion.Path;
+            var task = mutation.Outcome is "applied" or "no_op" or "conflict"
+                ? operations.ReadTask(taskId)
+                : null;
+            var errorResult = mutation.Outcome is "applied" or "no_op"
+                ? null
+                : new CliError(MutationErrorCode(mutation.Outcome), mutation.Error ?? $"Task completion was rejected: {mutation.Outcome}.");
+            var result = new TaskCompletionResult(
+                errorResult is null,
+                target.VaultRoot!,
+                taskId,
+                path,
+                task is null ? null : ToTaskResult(task, path),
+                ToMutationResult(mutation, ["status"]),
+                errorResult);
+
+            if (options.Json)
+                WriteJson(result);
+            else if (errorResult is null)
+                Console.Out.WriteLine($"Task '{taskId}' marked done at '{path}'.");
+            else
+                Console.Error.WriteLine($"{errorResult.Code}: {errorResult.Message}");
+
+            return errorResult is null
+                ? 0
+                : mutation.Outcome switch
+                {
+                    "conflict" or "mutation_id_reused" => 5,
+                    "not_found" => 4,
+                    _ => 3,
+                };
+        }
+        catch (Exception exception)
+        {
+            return Fail("vault_error", exception.Message, 6, options.Json, target.VaultRoot);
+        }
+    }
+
+    private static int ReadArtifact(string taskId, string filename, string[] args)
+    {
+        if (!TryParseArguments(args, allowAppend: false, out var options, out var error))
+            return Fail("invalid_command", error!, 2, args.Contains("--json"));
+        if (!IsValidTaskId(taskId))
+            return Fail("invalid_input", "Task ID must contain only letters, digits, and hyphens.", 3, options.Json);
+        if (options.Positional.Length > 0 || HasTaskUpdateOptions(options))
+            return Fail("invalid_command", "Artifact read accepts only --vault and --json.", 2, options.Json);
+
+        var target = ResolveTarget(options.Vault);
+        if (target.Error is not null)
+            return Fail(target.Error.Code, target.Error.Message, target.Error.ExitCode, options.Json);
+
+        try
+        {
+            var vault = new VaultService(target.TaskDirectory!);
+            var operations = new ManagedTaskOperations(vault, new ResourceMutationService(target.TaskDirectory!, vault));
+            var artifact = operations.ReadArtifact(taskId, filename);
+            var result = new ArtifactReadResult(
+                artifact.ErrorCode is null,
+                target.VaultRoot!,
+                artifact.Path,
+                artifact.Content,
+                artifact.ResourceRevision,
+                artifact.ErrorCode is null ? null : new CliError(artifact.ErrorCode, artifact.ErrorMessage ?? artifact.ErrorCode));
+            if (options.Json)
+                WriteJson(result);
+            else if (artifact.ErrorCode is null)
+                Console.Out.WriteLine(artifact.Content);
+            else
+                Console.Error.WriteLine($"{artifact.ErrorCode}: {artifact.ErrorMessage}");
+            return artifact.ErrorCode switch
+            {
+                null => 0,
+                "not_found" => 4,
+                _ => 3,
+            };
+        }
+        catch (Exception exception)
+        {
+            return Fail("vault_error", exception.Message, 6, options.Json, target.VaultRoot);
+        }
+    }
+
+    private static int AddArtifact(string taskId, string filename, string[] args)
+    {
+        if (!TryParseArguments(args, allowAppend: false, out var options, out var error, allowIfAbsent: true))
+            return Fail("invalid_command", error!, 2, args.Contains("--json"));
+        if (!IsValidTaskId(taskId))
+            return Fail("invalid_input", "Task ID must contain only letters, digits, and hyphens.", 3, options.Json);
+        if (options.Positional.Length > 0
+            || options.Value is null
+            || options.FieldsJson is not null
+            || options.LinkType is not null
+            || options.LinkValue is not null
+            || options.Label is not null
+            || options.IfRevision is null && options.Mode == "overwrite" && !options.IfAbsent
+            || string.IsNullOrWhiteSpace(options.MutationId))
+            return Fail("precondition_required", "--value, --mutation-id, and the applicable artifact precondition are required.", 3, options.Json);
+
+        var target = ResolveTarget(options.Vault);
+        if (target.Error is not null)
+            return Fail(target.Error.Code, target.Error.Message, target.Error.ExitCode, options.Json);
+
+        try
+        {
+            var vault = new VaultService(target.TaskDirectory!);
+            var operations = new ManagedTaskOperations(vault, new ResourceMutationService(target.TaskDirectory!, vault));
+            var artifact = operations.AddArtifact(
+                taskId,
+                filename,
+                options.Value,
+                options.MutationId,
+                options.IfAbsent ? true : null,
+                options.IfRevision,
+                options.Mode);
+            var mutation = artifact.Mutation;
+            var mutationResult = mutation is null ? null : ToMutationResult(mutation, Array.Empty<string>());
+            var errorResult = artifact.ErrorCode is not null
+                ? new CliError(artifact.ErrorCode, artifact.ErrorMessage ?? artifact.ErrorCode)
+                : mutation is not null && mutation.Outcome is not ("applied" or "no_op")
+                    ? new CliError(MutationErrorCode(mutation.Outcome), mutation.Error ?? $"Artifact write was rejected: {mutation.Outcome}.")
+                    : null;
+            var result = new ArtifactWriteResult(
+                errorResult is null,
+                target.VaultRoot!,
+                artifact.Path,
+                artifact.Kind,
+                artifact.Size,
+                artifact.Inline,
+                artifact.Reason,
+                mutationResult,
+                errorResult);
+            if (options.Json)
+                WriteJson(result);
+            else if (errorResult is null)
+                Console.Out.WriteLine($"Artifact '{artifact.Path}' {mutation!.Outcome}.");
+            else
+                Console.Error.WriteLine($"{errorResult.Code}: {errorResult.Message}");
+
+            return errorResult is null
+                ? 0
+                : mutation?.Outcome switch
+                {
+                    "conflict" or "mutation_id_reused" => 5,
+                    "not_found" => 4,
+                    _ => 3,
+                };
         }
         catch (Exception exception)
         {
@@ -1266,6 +1457,7 @@ internal static class GlassworkCli
         string? blocker = null;
         string? date = null;
         string? inMyDay = null;
+        string? mode = null;
         int? limit = null;
         var myDayOnly = false;
         var json = false;
@@ -1301,7 +1493,7 @@ internal static class GlassworkCli
             }
             else if (argument is "--vault" or "--value" or "--fields-json" or "--link-type" or "--link-value" or "--label"
                      or "--ado-work-item-id" or "--state" or "--if-revision" or "--mutation-id"
-                     or "--blocker" or "--date" or "--in-my-day" or "--limit")
+                     or "--blocker" or "--date" or "--in-my-day" or "--limit" or "--mode")
             {
                 if (++index >= args.Length || args[index].StartsWith("--", StringComparison.Ordinal))
                 {
@@ -1352,6 +1544,9 @@ internal static class GlassworkCli
                     case "--in-my-day":
                         inMyDay = optionValue;
                         break;
+                    case "--mode":
+                        mode = optionValue;
+                        break;
                     case "--limit":
                         if (!int.TryParse(optionValue, out var parsedLimit) || parsedLimit is < 1 or > 100)
                         {
@@ -1388,7 +1583,7 @@ internal static class GlassworkCli
 
         options = new ParsedOptions(
             vault, value, fieldsJson, linkType, linkValue, label, adoWorkItemId, state,
-            revision, mutationId, depth, blocker, date, inMyDay, limit, myDayOnly, json, append, ifAbsent,
+            revision, mutationId, depth, blocker, date, inMyDay, mode, limit, myDayOnly, json, append, ifAbsent,
             positional.ToArray());
         error = null;
         return true;
@@ -1556,6 +1751,7 @@ internal static class GlassworkCli
         || options.State is not null
         || options.Date is not null
         || options.InMyDay is not null
+        || options.Mode is not null
         || options.Limit is not null
         || options.MyDayOnly;
 
@@ -1575,6 +1771,7 @@ internal static class GlassworkCli
         || options.State is not null
         || options.Date is not null
         || options.InMyDay is not null
+        || options.Mode is not null
         || options.Limit is not null
         || options.MyDayOnly;
 
@@ -1757,7 +1954,7 @@ internal static class GlassworkCli
           glasswork --help
           glasswork --version
           glasswork capabilities [--json]
-          glasswork guide <manifest|bootstrap|task-read-update|task-start-resume|sprint-import|plan-my-day>
+          glasswork guide <manifest|bootstrap|task-read-update|task-start-resume|wrap-up|sprint-import|plan-my-day>
           glasswork vault resolve [--vault <vault-root>] [--json]
           glasswork task list [--vault <vault-root>] [--json]
           glasswork task create <task-id> --fields-json <object> --if-absent --mutation-id <id> [--vault <vault-root>] [--json]
@@ -1773,6 +1970,9 @@ internal static class GlassworkCli
           glasswork task notes-update <task-id> --value <text> --if-revision <revision> --mutation-id <id> [--append] [--vault <vault-root>] [--json]
           glasswork task context <task-id> [--depth <0-3>] [--vault <vault-root>] [--json]
           glasswork task status-update <task-id> --value <todo|in-progress> --if-revision <revision> --mutation-id <id> [--vault <vault-root>] [--json]
+          glasswork task complete <task-id> --if-revision <revision> --mutation-id <id> [--vault <vault-root>] [--json]
+          glasswork artifact get <task-id> <filename> [--vault <vault-root>] [--json]
+          glasswork artifact add <task-id> <filename> --value <content> --if-absent|--if-revision <revision> --mutation-id <id> [--mode <create|overwrite>] [--vault <vault-root>] [--json]
           glasswork task subtask-add <task-id> --value <title> --if-revision <revision> --mutation-id <id> [--vault <vault-root>] [--json]
           glasswork task subtask-status <task-id> <index> --value <todo|in_progress|blocked|done|dropped> [--blocker <reason>] --if-revision <revision> --mutation-id <id> [--vault <vault-root>] [--json]
           glasswork task my-day-set <task-id> [--date <yyyy-MM-dd>] --if-revision <revision> --mutation-id <id> [--vault <vault-root>] [--json]
@@ -1819,6 +2019,31 @@ internal static class GlassworkCli
         string TaskId,
         TaskResult? Task,
         MutationResult Mutation,
+        CliError? Error);
+    private sealed record TaskCompletionResult(
+        bool Ok,
+        string Vault,
+        string TaskId,
+        string? Path,
+        TaskResult? Task,
+        MutationResult Mutation,
+        CliError? Error);
+    private sealed record ArtifactReadResult(
+        bool Ok,
+        string Vault,
+        string? Path,
+        string? Content,
+        string? ResourceRevision,
+        CliError? Error);
+    private sealed record ArtifactWriteResult(
+        bool Ok,
+        string Vault,
+        string? Path,
+        string? Kind,
+        long? Size,
+        bool? Inline,
+        string? Reason,
+        MutationResult? Mutation,
         CliError? Error);
     private sealed record TaskNotesUpdateResult(
         bool Ok,
@@ -1982,6 +2207,7 @@ internal static class GlassworkCli
         string? Blocker,
         string? Date,
         string? InMyDay,
+        string? Mode,
         int? Limit,
         bool MyDayOnly,
         bool Json,

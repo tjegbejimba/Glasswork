@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Globalization;
 using Glasswork.Core.Models;
@@ -38,6 +39,27 @@ public sealed record ManagedTaskBacklink(
 public sealed record ManagedTaskUpdateResult(
     ResourceMutationOutcome Mutation,
     string[] UpdatedFields);
+
+public sealed record ManagedArtifactReadResult(
+    string? ErrorCode,
+    string? ErrorMessage,
+    string? Content,
+    string? Path,
+    string? ResourceRevision);
+
+public sealed record ManagedArtifactWriteResult(
+    string? ErrorCode,
+    string? ErrorMessage,
+    string? Path,
+    string? Kind,
+    long? Size,
+    bool? Inline,
+    string? Reason,
+    ResourceMutationOutcome? Mutation);
+
+public sealed record ManagedTaskCompletionResult(
+    ResourceMutationOutcome Mutation,
+    string? Path);
 
 public sealed record ManagedSubtaskUpdate(
     bool HasStatus = false,
@@ -137,6 +159,168 @@ public sealed class ManagedTaskOperations
             .OrderBy(entry => entry.Task.Id, StringComparer.Ordinal)
             .ThenBy(entry => entry.Path, StringComparer.Ordinal)
             .ToArray();
+
+    public ManagedArtifactReadResult ReadArtifact(string? taskId, string? filename)
+    {
+        var safeId = TaskIdPolicy.Sanitize(taskId);
+        if (safeId is null || !string.Equals(safeId, taskId?.Trim(), StringComparison.Ordinal))
+            return ArtifactReadError("not_found", $"Task '{taskId}' not found.");
+        if (_vault.Load(safeId) is null)
+            return ArtifactReadError("not_found", $"Task '{safeId}' not found.");
+        if (string.IsNullOrWhiteSpace(filename))
+            return ArtifactReadError("invalid_filename", "filename is required.");
+        if (filename.Contains('/') || filename.Contains('\\'))
+            return ArtifactReadError("path_traversal", $"Filename '{filename}' is not allowed. Use a simple filename without path separators or '..'.");
+
+        var path = ResolveArtifactPath(safeId, filename);
+        if (path is null)
+            return ArtifactReadError("path_traversal", $"Filename '{filename}' is not allowed. Use a simple filename without path separators or '..'.");
+
+        if (!File.Exists(path) || !ArtifactCommitPolicy.IsCommitted(path))
+            return ArtifactReadError("not_found", $"Artifact '{filename}' not found for task '{safeId}'.");
+
+        var bytes = _mutations.ReadTaskOwnedFile(path);
+        if (bytes is null || !ArtifactCommitPolicy.IsCommitted(path))
+            return ArtifactReadError("not_found", $"Artifact '{filename}' not found for task '{safeId}'.");
+
+        return new ManagedArtifactReadResult(
+            null,
+            null,
+            Encoding.UTF8.GetString(bytes),
+            $"{safeId}.artifacts/{Path.GetFileName(path)}",
+            ResourceMutationService.Revision(bytes));
+    }
+
+    public ManagedArtifactWriteResult AddArtifact(
+        string? taskId,
+        string? filename,
+        string? content,
+        string? mutationId,
+        bool? ifAbsent,
+        string? ifRevision,
+        string? mode = null)
+    {
+        var safeId = TaskIdPolicy.Sanitize(taskId);
+        if (safeId is null || !string.Equals(safeId, taskId?.Trim(), StringComparison.Ordinal))
+            return ArtifactWriteError("not_found", $"Task '{taskId}' not found.");
+        if (_vault.Load(safeId) is null)
+            return ArtifactWriteError("not_found", $"Task '{safeId}' not found.");
+        if (string.IsNullOrWhiteSpace(filename))
+            return ArtifactWriteError("invalid_filename", "filename is required.");
+        if (filename.Contains('/') || filename.Contains('\\'))
+            return ArtifactWriteError("path_traversal", $"Filename '{filename}' is not allowed. Use a simple filename without path separators or '..'.");
+        if (content is null)
+            return ArtifactWriteError("invalid_content", "content is required.");
+
+        var effectiveMode = mode?.Trim().ToLowerInvariant() ?? "create";
+        if (effectiveMode is not ("create" or "overwrite"))
+            return ArtifactWriteError("invalid_mode", $"Invalid mode '{mode}'. Valid values: create, overwrite.");
+
+        var path = ResolveArtifactPath(safeId, filename);
+        if (path is null)
+            return ArtifactWriteError("path_traversal", $"Filename '{filename}' is not allowed. Use a simple filename without path separators or '..'.");
+
+        var kind = ArtifactKindResolver.Resolve(path);
+        if (kind is ArtifactKind.Image or ArtifactKind.Other)
+            return ArtifactWriteError("invalid_filename",
+                $"Filename '{filename}' has a binary extension. Use add_artifact only for text files. Binary artifacts are not created through this operation.");
+
+        if (string.IsNullOrWhiteSpace(mutationId)
+            || (effectiveMode == "create" && (ifAbsent != true || ifRevision is not null))
+            || (effectiveMode == "overwrite"
+                && !((ifAbsent == true && string.IsNullOrWhiteSpace(ifRevision))
+                     || (ifAbsent is null && !string.IsNullOrWhiteSpace(ifRevision)))))
+        {
+            return new ManagedArtifactWriteResult(
+                "precondition_required",
+                "mutation_id and exactly one applicable artifact precondition are required: if_absent: true for creation or if_revision for overwrite.",
+                null,
+                null,
+                null,
+                null,
+                null,
+                null);
+        }
+
+        var mutation = _mutations.CommitTaskOwnedFileConditional(
+            path,
+            Encoding.UTF8.GetBytes(content),
+            overwrite: effectiveMode == "overwrite",
+            mutationId,
+            ifRevision,
+            ifAbsent);
+        if (mutation.Error is not null || mutation.Outcome is not ("applied" or "no_op"))
+            return new ManagedArtifactWriteResult(null, null, null, null, null, null, null, mutation);
+        if (mutation.Replayed)
+            return new ManagedArtifactWriteResult(null, null, null, null, null, null, null, mutation);
+
+        var size = new FileInfo(path).Length;
+        var inline = kind is ArtifactKind.Markdown or ArtifactKind.Text
+            && size <= ArtifactCaps.InlineTextBytes;
+        var reason = inline
+            ? null
+            : size > ArtifactCaps.InlineTextBytes
+                ? "over_cap"
+                : kind is ArtifactKind.Html or ArtifactKind.Image or ArtifactKind.Other
+                    ? "binary"
+                    : null;
+
+        return new ManagedArtifactWriteResult(
+            null,
+            null,
+            $"{safeId}.artifacts/{Path.GetFileName(path)}",
+            kind.ToString(),
+            size,
+            inline,
+            reason,
+            mutation);
+    }
+
+    public ManagedTaskCompletionResult CompleteTask(
+        string? taskId,
+        string? mutationId,
+        string? ifRevision)
+    {
+        var safeId = TaskIdPolicy.Sanitize(taskId);
+        if (safeId is null || !string.Equals(safeId, taskId?.Trim(), StringComparison.Ordinal))
+            return new ManagedTaskCompletionResult(
+                RejectedTaskUpdate(mutationId, ifRevision, "validation_error", "task_id must contain only lowercase letters, digits, and hyphens.").Mutation,
+                null);
+        if (string.IsNullOrWhiteSpace(mutationId) || string.IsNullOrWhiteSpace(ifRevision))
+            return new ManagedTaskCompletionResult(
+                RejectedTaskUpdate(mutationId, ifRevision, "precondition_required", "mutation_id and if_revision are required.").Mutation,
+                null);
+
+        var locations = _vault.LoadAllForDiscovery()
+            .Where(entry => string.Equals(entry.Task.Id, safeId, StringComparison.Ordinal))
+            .Select(entry => entry.Path)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        if (locations.Length == 0 || _vault.Load(safeId) is null)
+        {
+            return new ManagedTaskCompletionResult(
+                RejectedTaskUpdate(mutationId, ifRevision, "not_found", $"Task '{safeId}' not found.").Mutation,
+                null);
+        }
+        if (locations.Length > 1)
+        {
+            return new ManagedTaskCompletionResult(
+                RejectedTaskUpdate(mutationId, ifRevision, "validation_error", $"Task '{safeId}' has more than one Vault location.").Mutation,
+                null);
+        }
+
+        var fields = JsonSerializer.SerializeToElement(new Dictionary<string, string>
+        {
+            ["status"] = GlassworkTask.Statuses.Done,
+        });
+        var mutation = _mutations.TransactSingleTask(
+            mutationId,
+            safeId,
+            ifRevision,
+            fields,
+            protectDone: true);
+        return new ManagedTaskCompletionResult(mutation, NormalizeOutputPath(locations[0]));
+    }
 
     public ResourceMutationOutcome CreateTask(
         string? taskId,
@@ -549,6 +733,25 @@ public sealed class ManagedTaskOperations
         string.IsNullOrWhiteSpace(size) || SizeBuckets.TryParse(size, out _)
             ? null
             : "size must be quick, short, focus, deep, break_down, or null.";
+
+    private string? ResolveArtifactPath(string taskId, string filename)
+    {
+        var artifactDirectory = Path.Combine(_vault.VaultPath, taskId + ".artifacts");
+        var resolved = Path.GetFullPath(Path.Combine(artifactDirectory, filename));
+        var prefix = Path.GetFullPath(artifactDirectory)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        return resolved.StartsWith(prefix, comparison) ? resolved : null;
+    }
+
+    private static ManagedArtifactReadResult ArtifactReadError(string code, string message) =>
+        new(code, message, null, null, null);
+
+    private static ManagedArtifactWriteResult ArtifactWriteError(string code, string message) =>
+        new(code, message, null, null, null, null, null, null);
 
     private IReadOnlyList<ManagedTaskContextNode> BuildContextSubtasks(
         string parentId,

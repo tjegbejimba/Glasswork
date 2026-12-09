@@ -60,7 +60,7 @@ Build and install the CLI package from a local feed:
 
 ```powershell
 dotnet pack src\Glasswork.Cli\Glasswork.Cli.csproj -o .artifacts\packages
-dotnet tool install --tool-path .artifacts\tools --add-source .artifacts\packages glasswork-cli --version 0.2.0
+dotnet tool install --tool-path .artifacts\tools --add-source .artifacts\packages glasswork-cli --version 0.3.0
 .artifacts\tools\glasswork.exe --help
 ```
 

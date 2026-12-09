@@ -27,6 +27,11 @@ public sealed class AgentGuidanceResources
     public static string TaskStartResume() =>
         AgentGuideCatalog.Read("task-start-resume")!;
 
+    [McpServerResource(UriTemplate = "glasswork://guidance/wrap-up", Name = "Wrap up Task work", MimeType = "text/markdown")]
+    [Description("Version-matched instructions for preserving progress, producing Artifacts, parking work, and explicitly completing eligible Tasks.")]
+    public static string WrapUp() =>
+        AgentGuideCatalog.Read("wrap-up")!;
+
     [McpServerResource(UriTemplate = "glasswork://guidance/sprint-import", Name = "Import and reconcile a sprint", MimeType = "text/markdown")]
     [Description("Version-matched instructions for guarded Task operations used by the sprint-import workflow.")]
     public static string SprintImport() =>

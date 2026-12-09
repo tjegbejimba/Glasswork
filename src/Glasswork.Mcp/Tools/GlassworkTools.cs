@@ -1011,19 +1011,16 @@ public sealed class GlassworkTools
 
     public string AddArtifact(string task_id, string filename, string? content, string? mode)
     {
-        var safeId = SanitizeId(task_id);
-        var artifactPath = safeId is null
-            ? null
-            : Path.Combine(_vaultPath, safeId + ".artifacts", filename);
-        var existingRevision = artifactPath is not null && File.Exists(artifactPath)
-            ? ResourceMutationService.Revision(File.ReadAllBytes(artifactPath))
-            : null;
-        return AddArtifact(task_id, filename, content,
+        var existing = _taskOperations.ReadArtifact(task_id, filename);
+        var existingRevision = existing.ErrorCode is null ? existing.ResourceRevision : null;
+        var effectiveMode = mode?.Trim().ToLowerInvariant() ?? "create";
+        return AddArtifact(
+            task_id,
+            filename,
+            content,
             Guid.NewGuid().ToString("N"),
-            !string.Equals(mode, "overwrite", StringComparison.OrdinalIgnoreCase) || existingRevision is null
-                ? true
-                : null,
-            existingRevision,
+            effectiveMode == "create" || existingRevision is null ? true : null,
+            effectiveMode == "overwrite" ? existingRevision : null,
             mode);
     }
 
@@ -1042,124 +1039,40 @@ public sealed class GlassworkTools
         using var scope = _logger?.BeginCall("add_artifact");
         try
         {
-            var effectiveMode = mode?.Trim().ToLowerInvariant() ?? "create";
-            if (string.IsNullOrWhiteSpace(mutation_id)
-                || (effectiveMode == "create" && if_absent != true)
-                || (effectiveMode == "overwrite"
-                    && string.IsNullOrWhiteSpace(if_revision)
-                    && if_absent != true))
-            {
-                scope?.SetResult("precondition_required");
-                return JsonSerializer.Serialize(new ErrorResult(
-                    "precondition_required",
-                    "mutation_id and if_absent: true for create or if_revision for overwrite are required."));
-            }
-
-            var safeId = SanitizeId(task_id);
-            if (safeId is null || !_vault.Exists(safeId))
-            {
-                scope?.SetResult("not_found");
-                return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
-            }
-
-            if (string.IsNullOrWhiteSpace(filename))
-            {
-                scope?.SetResult("error");
-                return JsonSerializer.Serialize(new ErrorResult("invalid_filename", "filename is required."));
-            }
-
-            if (content is null)
-            {
-                scope?.SetResult("error");
-                return JsonSerializer.Serialize(new ErrorResult("invalid_content", "content is required."));
-            }
-
-            // Reject anything that is not a simple filename. VaultPathGuard only
-            // checks that the resolved path stays inside the artifact folder — a
-            // value like "nested/plan.md" passes that check but then crashes
-            // File.WriteAllText with DirectoryNotFoundException because we only
-            // CreateDirectory the artifact folder itself. Catch it here so the
-            // structured envelope owns the failure.
-            if (filename.Contains('/') || filename.Contains('\\'))
-            {
-                scope?.SetResult("error");
-                return JsonSerializer.Serialize(new ErrorResult("path_traversal",
-                    $"Filename '{filename}' is not allowed. Use a simple filename without path separators or '..'."));
-            }
-
-            var artifactFolder = Path.Combine(_vaultPath, safeId + ".artifacts");
-
-            // Detect artifact kind to determine if file type is allowed
-            var kind = ArtifactKindResolver.Resolve(Path.Combine(artifactFolder, filename));
-            if (kind == ArtifactKind.Image || kind == ArtifactKind.Other)
-            {
-                scope?.SetResult("error");
-                return JsonSerializer.Serialize(new ErrorResult("invalid_filename",
-                    $"Filename '{filename}' has a binary extension. Use add_artifact only for text files (.md, .txt, .html, .htm). For binary artifacts, write the file directly to the artifact folder via atomic temp→rename."));
-            }
-
-            string resolvedPath;
-            try
-            {
-                resolvedPath = VaultPathGuard.EnsurePathInVault(artifactFolder, filename);
-            }
-            catch (ArgumentException)
-            {
-                scope?.SetResult("error");
-                return JsonSerializer.Serialize(new ErrorResult("path_traversal",
-                    $"Filename '{filename}' is not allowed. Use a simple filename without path separators or '..'."));
-            }
-
-            if (effectiveMode != "create" && effectiveMode != "overwrite")
-            {
-                scope?.SetResult("error");
-                return JsonSerializer.Serialize(new ErrorResult("invalid_mode",
-                    $"Invalid mode '{mode}'. Valid values: create, overwrite."));
-            }
-
-            Directory.CreateDirectory(artifactFolder);
-            
             var writeSw = Stopwatch.StartNew();
-            var mutation = _mutations.CommitTaskOwnedFileConditional(
-                resolvedPath,
-                Encoding.UTF8.GetBytes(content),
-                overwrite: effectiveMode == "overwrite",
+            var artifact = _taskOperations.AddArtifact(
+                task_id,
+                filename,
+                content,
                 mutation_id,
+                if_absent,
                 if_revision,
-                if_absent);
+                mode);
+            if (artifact.ErrorCode is not null)
+            {
+                scope?.SetResult(artifact.ErrorCode);
+                return JsonSerializer.Serialize(new ErrorResult(artifact.ErrorCode, artifact.ErrorMessage ?? artifact.ErrorCode));
+            }
+
+            var mutation = artifact.Mutation!;
             if (mutation.Error is not null || mutation.Outcome is not ("applied" or "no_op"))
             {
+                scope?.SetResult(mutation.Outcome);
                 return SerializeMutationOutcome(mutation);
             }
             if (mutation.Replayed)
+            {
+                scope?.SetResult(mutation.Outcome);
                 return SerializeMutationOutcome(mutation);
+            }
             scope?.RecordPhase("write", writeSw.ElapsedMilliseconds);
 
-            // Populate result with new additive fields
-            // Compute inline/reason using same decision logic as loaders
-            var fileInfo = new FileInfo(resolvedPath);
-            var size = fileInfo.Length;
-            bool inline = (kind == ArtifactKind.Markdown || kind == ArtifactKind.Text) && size <= ArtifactCaps.InlineTextBytes;
-            string? reason = null;
-            if (!inline)
-            {
-                if (size > ArtifactCaps.InlineTextBytes)
-                {
-                    reason = "over_cap";
-                }
-                else if (kind == ArtifactKind.Html || kind == ArtifactKind.Image || kind == ArtifactKind.Other)
-                {
-                    reason = "binary";
-                }
-            }
-            
-            var resultPath = TodoRelativeArtifactPath(safeId, Path.GetFileName(resolvedPath));
             return JsonSerializer.Serialize(new AddArtifactResult(
-                Path: resultPath,
-                Kind: kind.ToString(),
-                Size: size,
-                Inline: inline,
-                Reason: reason,
+                Path: artifact.Path!,
+                Kind: artifact.Kind!,
+                Size: artifact.Size!.Value,
+                Inline: artifact.Inline!.Value,
+                Reason: artifact.Reason,
                 ResourceRevision: mutation.CurrentRevision));
         }
         catch
@@ -1179,50 +1092,48 @@ public sealed class GlassworkTools
         using var scope = _logger?.BeginCall("get_artifact");
         try
         {
-            var safeId = SanitizeId(task_id);
-            if (safeId is null || !_vault.Exists(safeId))
-            {
-                scope?.SetResult("not_found");
-                return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
-            }
-
-            if (string.IsNullOrWhiteSpace(filename))
-            {
-                scope?.SetResult("error");
-                return JsonSerializer.Serialize(new ErrorResult("invalid_filename", "filename is required."));
-            }
-
-            var artifactFolder = Path.Combine(_vaultPath, safeId + ".artifacts");
-
-            string resolvedPath;
-            try
-            {
-                resolvedPath = VaultPathGuard.EnsurePathInVault(artifactFolder, filename);
-            }
-            catch (ArgumentException)
-            {
-                scope?.SetResult("error");
-                return JsonSerializer.Serialize(new ErrorResult("path_traversal",
-                    $"Filename '{filename}' is not allowed. Use a simple filename without path separators or '..'."));
-            }
-
-            if (!File.Exists(resolvedPath))
-            {
-                scope?.SetResult("not_found");
-                return JsonSerializer.Serialize(new ErrorResult("not_found",
-                    $"Artifact '{filename}' not found for task '{safeId}'."));
-            }
-
             var readSw = Stopwatch.StartNew();
-            var artifactBytes = File.ReadAllBytes(resolvedPath);
-            var content = Encoding.UTF8.GetString(artifactBytes);
+            var artifact = _taskOperations.ReadArtifact(task_id, filename);
+            if (artifact.ErrorCode is not null)
+            {
+                scope?.SetResult(artifact.ErrorCode);
+                return JsonSerializer.Serialize(new ErrorResult(artifact.ErrorCode, artifact.ErrorMessage ?? artifact.ErrorCode));
+            }
             scope?.RecordPhase("read_artifact", readSw.ElapsedMilliseconds);
 
-            var resultPath = TodoRelativeArtifactPath(safeId, Path.GetFileName(resolvedPath));
             return JsonSerializer.Serialize(new GetArtifactResult(
-                Content: content,
-                Path: resultPath,
-                ResourceRevision: ResourceMutationService.Revision(artifactBytes)));
+                Content: artifact.Content!,
+                Path: artifact.Path!,
+                ResourceRevision: artifact.ResourceRevision!));
+        }
+        catch
+        {
+            scope?.SetResult("error");
+            throw;
+        }
+    }
+
+    [McpServerTool(Name = "complete_task")]
+    [ToolPrecondition(VaultPathReadablePrecondition.PreconditionName)]
+    [Description("Explicitly mark an eligible Task done after user approval. Does not move the Task file or change Subtask statuses.")]
+    public string CompleteTask(
+        [Description("Task ID to complete.")] string task_id,
+        [Description("Client-generated idempotency key.")] string? mutation_id,
+        [Description("Resource Revision observed before completion.")] string? if_revision)
+    {
+        using var scope = _logger?.BeginCall("complete_task");
+        try
+        {
+            var completion = _taskOperations.CompleteTask(task_id, mutation_id, if_revision);
+            var mutation = completion.Mutation;
+            scope?.SetResult(mutation.Outcome);
+            var mutationEnvelope = JsonSerializer.Deserialize<JsonElement>(SerializeMutationOutcome(mutation));
+            return JsonSerializer.Serialize(new
+            {
+                task_id,
+                path = completion.Path,
+                mutation = mutationEnvelope,
+            });
         }
         catch
         {

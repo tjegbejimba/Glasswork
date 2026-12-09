@@ -126,6 +126,7 @@ side-by-side version.
 | `reconcile_ado_task` | current | Apply the exact authoritative ADO cancellation/resumed-active state machine |
 | `preflight_delete_task` | current | Preview Hard-deletion impact and obtain its preflight revision |
 | `delete_task` | current | Permanently delete a guarded Task subtree and repair inbound Wiki links |
+| `complete_task` | current | Explicitly complete an eligible Task without moving its file or changing Subtasks |
 | `add_task` | v0.2.0 | Create a new task file |
 | `update_task` | v0.8.0 | Update an existing task (partial updates supported) |
 | `list_tasks` | v0.2.0 | List task summaries (structural enumeration — filter by status or parent) |
@@ -136,6 +137,11 @@ side-by-side version.
 | `search_tasks` | v0.5.0 | Topic-driven task discovery — ranked, scoped, with per-hit snippets |
 | `set_my_day` | v0.6.0 | Direct-pin an existing task into My Day for a date |
 | `list_backlinks` | v0.7.0 | List wiki pages that reference a task via `[[task-id]]` |
+
+The matching workflow guides are available in `resources/list`:
+`glasswork://guidance/manifest`, `bootstrap`, `task-read-update`,
+`task-start-resume`, `wrap-up`, `sprint-import`, and `plan-my-day`. Each
+installed CLI/MCP component packages the same version-matched guide content.
 
 ### `get_capabilities`
 
@@ -680,7 +686,8 @@ Read a single artifact's content by task ID and filename. Built for agent-to-age
 ```json
 {
   "content": "string — full markdown content",
-  "path": "string — todo-relative path, e.g. task-id.artifacts/plan.md"
+  "path": "string — todo-relative path, e.g. task-id.artifacts/plan.md",
+  "resource_revision": "string — revision of the returned artifact bytes"
 }
 ```
 
@@ -702,8 +709,11 @@ Re-reads from disk on every call (no cache). `filename` must be a simple name wi
 ```json
 {
   "task_id": "string (required) — owning task ID",
-  "filename": "string (required) — must end in .md, no path separators",
-  "content": "string (required) — full markdown content",
+  "filename": "string (required) — simple filename with a supported text Artifact kind",
+  "content": "string (required) — full text content",
+  "mutation_id": "string (required) — client-generated idempotency key",
+  "if_absent": "true for creation",
+  "if_revision": "current Artifact Resource Revision for replacement",
   "mode": "string (optional) — \"create\" (default) | \"overwrite\""
 }
 ```
@@ -712,7 +722,12 @@ Re-reads from disk on every call (no cache). `filename` must be a simple name wi
 
 ```json
 {
-  "path": "string — todo-relative path to the created file, e.g. task-id.artifacts/plan.md"
+  "path": "string — todo-relative path to the file, e.g. task-id.artifacts/plan.md",
+  "kind": "Markdown | Text | Html",
+  "size": "number — bytes",
+  "inline": "boolean — whether the Artifact body fits the inline text limit",
+  "reason": "optional explanation when not inline",
+  "resource_revision": "string — revision of the written Artifact bytes"
 }
 ```
 
@@ -721,17 +736,49 @@ Re-reads from disk on every call (no cache). `filename` must be a simple name wi
 | `error` value | When |
 |---|---|
 | `not_found` | The task ID does not exist in the vault |
-| `invalid_filename` | `filename` is null, empty, whitespace, or does not end in `.md` |
+| `invalid_filename` | `filename` is empty/whitespace or resolves to an unsupported/binary Artifact kind |
 | `invalid_content` | `content` is null |
 | `invalid_mode` | `mode` is not null, `"create"`, or `"overwrite"` (case-insensitive, whitespace-trimmed) |
 | `path_traversal` | `filename` contains a path separator (`/` or `\`), `..`, is absolute, or resolves outside the artifact folder |
-| `conflict` | A file with that name already exists and `mode` is `"create"` (or omitted). Pass `mode: "overwrite"` to replace existing files |
+| `precondition_required` | A creation is missing `if_absent: true`, or replacement is missing the current `if_revision` |
+| `conflict` | A create-only target already exists, or an overwrite Resource Revision is stale |
 
 **Mode behavior:**
-- `mode: "create"` (or omitted) — create-only semantics. Returns `{error: "conflict"}` if the file already exists.
-- `mode: "overwrite"` — create-or-replace semantics. If the file exists, replaces its content. If it doesn't exist, creates it. Use this for iterative agent workflows that refine artifacts across multiple turns.
+- `mode: "create"` (or omitted) — requires `if_absent: true`; fails with `conflict` if the file already exists.
+- `mode: "overwrite"` — requires `if_absent: true` when creating a missing file, or the current `if_revision` when replacing an existing file. Replacements never accept an unconditional overwrite.
 
-Artifacts are stored under `<vault>/wiki/todo/<task-id>.artifacts/<filename>`. The write is registered with `SelfWriteCoordinator` so the running Glasswork app does not raise a spurious "external change" banner.
+Supported text kinds include Markdown, plain text, and HTML. Image and other
+binary Artifact kinds are not created by this operation. Artifacts are stored
+under `<vault>/wiki/todo/<task-id>.artifacts/<filename>`. The shared managed
+operation enforces containment, request-consistent replay, atomic replacement,
+and `SelfWriteCoordinator` registration. Raw file writes are not a fallback.
+
+---
+
+### `complete_task`
+
+Completes a Task only when explicitly requested and after the caller has checked
+the current Task and obtained any required user approval. The operation applies
+the existing managed `done` transition and completion timestamp behavior.
+
+**Input**
+
+```json
+{
+  "task_id": "string (required) — Task to complete",
+  "mutation_id": "string (required) — client-generated idempotency key",
+  "if_revision": "string (required) — Resource Revision from the latest Task read"
+}
+```
+
+**Output**
+
+The response includes the Task's current path relative to `wiki/todo` and the
+standard mutation outcome, including replay or conflict details. Completion
+does not move the Task into `done/` or change any Subtask status. Cancelled
+Tasks must be restored first; Tasks with missing blocker details remain
+ineligible until repaired. A stale revision or rejected lifecycle transition
+does not authorize a retry through another transport.
 
 ---
 

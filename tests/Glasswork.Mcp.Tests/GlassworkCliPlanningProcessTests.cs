@@ -227,11 +227,126 @@ public sealed class GlassworkCliPlanningProcessTests
     }
 
     [TestMethod]
+    public async Task WrapUpCommandsCreateRetrieveAndCompleteWithoutMovingOrRewritingProgress()
+    {
+        _vault.Save(new GlassworkTask
+        {
+            Id = "cli-wrap-up",
+            Title = "CLI wrap-up acceptance",
+            Description = "Stable Description",
+            Notes = "Earlier progress",
+            Subtasks =
+            [
+                new SubTask { Text = "Completed step", Status = "done", IsCompleted = true },
+                new SubTask { Text = "Unfinished follow-up", Status = "in_progress" },
+            ],
+        });
+        var mcpTools = new GlassworkTools(new VaultContext(_vaultRoot));
+
+        var artifactWrite = await RunCliProcessAsync(
+            "artifact", "add", "cli-wrap-up", "handoff.md",
+            "--value", "# Handoff\n\nWhat shipped and what remains.",
+            "--if-absent",
+            "--mutation-id", "cli-wrap-artifact",
+            "--vault", _vaultRoot,
+            "--json");
+        Assert.AreEqual(0, artifactWrite.ExitCode, artifactWrite.StandardError + artifactWrite.StandardOutput);
+        using var artifactWriteResult = JsonDocument.Parse(artifactWrite.StandardOutput);
+        Assert.AreEqual("cli-wrap-up.artifacts/handoff.md",
+            artifactWriteResult.RootElement.GetProperty("path").GetString());
+        Assert.AreEqual("applied",
+            artifactWriteResult.RootElement.GetProperty("mutation").GetProperty("outcome").GetString());
+        Assert.AreEqual("Markdown", artifactWriteResult.RootElement.GetProperty("kind").GetString());
+
+        using var artifactReplay = JsonDocument.Parse(mcpTools.AddArtifact(
+            "cli-wrap-up",
+            "handoff.md",
+            "# Handoff\n\nWhat shipped and what remains.",
+            mutation_id: "cli-wrap-artifact",
+            if_absent: true,
+            if_revision: null));
+        Assert.IsTrue(artifactReplay.RootElement.GetProperty("replayed").GetBoolean());
+        using var mcpArtifactRead = JsonDocument.Parse(mcpTools.GetArtifact("cli-wrap-up", "handoff.md"));
+        using var artifactRead = JsonDocument.Parse(await RunCliAsync(
+            "artifact", "get", "cli-wrap-up", "handoff.md", "--vault", _vaultRoot, "--json"));
+        Assert.AreEqual("# Handoff\n\nWhat shipped and what remains.",
+            artifactRead.RootElement.GetProperty("content").GetString());
+        Assert.AreEqual(mcpArtifactRead.RootElement.GetProperty("path").GetString(),
+            artifactRead.RootElement.GetProperty("path").GetString());
+        Assert.AreEqual(
+            artifactWriteResult.RootElement.GetProperty("mutation").GetProperty("currentRevision").GetString(),
+            artifactRead.RootElement.GetProperty("resourceRevision").GetString());
+
+        var observed = _vault.Load("cli-wrap-up")!;
+        var completed = await RunCliProcessAsync(
+            "task", "complete", "cli-wrap-up",
+            "--if-revision", observed.ResourceRevision!,
+            "--mutation-id", "cli-wrap-completion",
+            "--vault", _vaultRoot,
+            "--json");
+        Assert.AreEqual(0, completed.ExitCode, completed.StandardError + completed.StandardOutput);
+        using var completionResult = JsonDocument.Parse(completed.StandardOutput);
+        Assert.IsTrue(completionResult.RootElement.GetProperty("ok").GetBoolean());
+        Assert.AreEqual("applied", completionResult.RootElement.GetProperty("mutation").GetProperty("outcome").GetString());
+        Assert.AreEqual("cli-wrap-up.md", completionResult.RootElement.GetProperty("path").GetString());
+
+        using var completionReplay = JsonDocument.Parse(mcpTools.CompleteTask(
+            "cli-wrap-up",
+            "cli-wrap-completion",
+            observed.ResourceRevision));
+        Assert.IsTrue(completionReplay.RootElement.GetProperty("mutation").GetProperty("replayed").GetBoolean());
+        Assert.AreEqual(
+            completionResult.RootElement.GetProperty("path").GetString(),
+            completionReplay.RootElement.GetProperty("path").GetString());
+
+        var updated = _vault.Load("cli-wrap-up")!;
+        Assert.AreEqual(GlassworkTask.Statuses.Done, updated.Status);
+        Assert.AreEqual("Stable Description", updated.Description);
+        Assert.AreEqual("Earlier progress", updated.Notes);
+        Assert.AreEqual("Unfinished follow-up", updated.Subtasks[1].Text);
+        Assert.IsTrue(File.Exists(Path.Combine(_vaultRoot, "wiki", "todo", "cli-wrap-up.md")));
+        Assert.IsFalse(File.Exists(Path.Combine(_vaultRoot, "wiki", "todo", "done", "cli-wrap-up.md")));
+    }
+
+    [TestMethod]
+    public async Task ParkedWrapUpAppendsNotesWithoutCompletingTaskOrUnfinishedSubtasks()
+    {
+        _vault.Save(new GlassworkTask
+        {
+            Id = "cli-wrap-parked",
+            Title = "Parked work",
+            Status = GlassworkTask.Statuses.InProgress,
+            Description = "Stable Description",
+            Notes = "Earlier unrelated Notes",
+            Subtasks = [new SubTask { Text = "Unfinished step", Status = "in_progress" }],
+        });
+        var observed = _vault.Load("cli-wrap-parked")!;
+
+        var appended = await RunCliProcessAsync(
+            "task", "notes-update", "cli-wrap-parked",
+            "--value", "### 2030-05-08\nParked with the next step recorded.",
+            "--append",
+            "--if-revision", observed.ResourceRevision!,
+            "--mutation-id", "cli-parked-notes",
+            "--vault", _vaultRoot,
+            "--json");
+
+        Assert.AreEqual(0, appended.ExitCode, appended.StandardError + appended.StandardOutput);
+        var updated = _vault.Load("cli-wrap-parked")!;
+        Assert.AreEqual(GlassworkTask.Statuses.InProgress, updated.Status);
+        Assert.AreEqual("Stable Description", updated.Description);
+        Assert.AreEqual("Earlier unrelated Notes\n\n### 2030-05-08\nParked with the next step recorded.", updated.Notes);
+        Assert.AreEqual("Unfinished step", updated.Subtasks.Single().Text);
+        Assert.AreEqual("in_progress", updated.Subtasks.Single().Status);
+    }
+
+    [TestMethod]
     public async Task PlanningGuideIsAvailableFromTheMatchingCliWithoutAVault()
     {
         var manifestText = await RunCliAsync("guide", "manifest");
         using var manifest = JsonDocument.Parse(manifestText);
         Assert.IsTrue(manifest.RootElement.GetProperty("guides").GetRawText().Contains("plan-my-day", StringComparison.Ordinal));
+        Assert.IsTrue(manifest.RootElement.GetProperty("guides").GetRawText().Contains("wrap-up", StringComparison.Ordinal));
         using var capabilities = JsonDocument.Parse(await RunCliAsync("capabilities", "--json"));
         var operations = capabilities.RootElement.GetProperty("operations")
             .EnumerateArray().Select(operation => operation.GetString()).ToArray();
@@ -240,6 +355,7 @@ public sealed class GlassworkCliPlanningProcessTests
             {
                 "backlog.list", "my-day.list", "overdue.list", "task.query",
                 "task.search", "task.my-day.set", "task.my-day.toggle",
+                "task.complete", "artifact.read", "artifact.create",
             },
             operations);
 
@@ -248,6 +364,19 @@ public sealed class GlassworkCliPlanningProcessTests
         StringAssert.Contains(guide, "Microsoft 365 access remains in the host's existing Work IQ/Microsoft 365 tools");
         StringAssert.Contains(guide, "capped at three");
         StringAssert.Contains(guide, "Do not blindly retry");
+
+        var wrapUpGuide = await RunCliAsync("guide", "wrap-up");
+        StringAssert.Contains(wrapUpGuide, "glasswork task complete");
+        StringAssert.Contains(wrapUpGuide, "does **not** move the Task into `done/`");
+        StringAssert.Contains(wrapUpGuide, "Task/Artifact Markdown directly");
+        var wrapUpEntryPoint = File.ReadAllText(Path.Combine(
+            FindRepositoryRoot(),
+            "skills",
+            "glasswork-wrap-up",
+            "SKILL.md"));
+        StringAssert.Contains(wrapUpEntryPoint, "Wrap up Glasswork task: <task-id>");
+        StringAssert.Contains(wrapUpEntryPoint, "glasswork guide wrap-up");
+        StringAssert.Contains(wrapUpEntryPoint, "glasswork://guidance/wrap-up");
 
         var entryPoint = File.ReadAllText(Path.Combine(
             FindRepositoryRoot(),

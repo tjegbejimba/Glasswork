@@ -8,6 +8,7 @@ The installed version reports its supported operations and managed-write guarant
 
 - `glasswork guide task-read-update` for Task reads and Notes updates.
 - `glasswork guide task-start-resume` for finding, orienting, starting, or resuming Task work.
+- `glasswork guide wrap-up` for recording a handoff, managing Artifacts, parking work, or explicitly completing an eligible Task.
 - `glasswork guide sprint-import` for guarded Task creation, updates, and ADO reconciliation.
 - `glasswork guide plan-my-day` for My Day planning evidence and guarded changes.
 
@@ -36,9 +37,12 @@ glasswork task create <task-id> --fields-json <object> --if-absent --mutation-id
 glasswork task update <task-id> --fields-json <object> --if-revision <resource-revision> --mutation-id <unique-id> --json
 glasswork task link-add <task-id> --link-type ado --link-value <url> --if-revision <resource-revision> --mutation-id <unique-id> --json
 glasswork task reconcile-ado <task-id> --ado-work-item-id <id> --state <exact-state> --if-revision <resource-revision> --mutation-id <unique-id> --json
+glasswork task complete <task-id> --if-revision <resource-revision> --mutation-id <unique-id> --json
+glasswork artifact get <task-id> <filename> --json
+glasswork artifact add <task-id> <filename> --value <content> --if-absent --mutation-id <unique-id> --json
 ```
 
-Read the relevant guide before the operation. For MCP-only hosts, read the matching `glasswork://guidance/task-read-update`, `glasswork://guidance/task-start-resume`, `glasswork://guidance/sprint-import`, or `glasswork://guidance/plan-my-day` resource. Use only tools advertised by that connected MCP server.
+Read the relevant guide before the operation. For MCP-only hosts, read the matching `glasswork://guidance/task-read-update`, `glasswork://guidance/task-start-resume`, `glasswork://guidance/wrap-up`, `glasswork://guidance/sprint-import`, or `glasswork://guidance/plan-my-day` resource. Use only tools advertised by that connected MCP server.
 
 Select transport based on availability or the host's explicit preference. A missing CLI or unavailable shell is a transport-access condition; a rejected operation, missing precondition, stale Resource Revision, or permission boundary is an operation result and is not a reason to switch transports. If a write response is uncertain, reconcile using the same mutation identifier and managed reads/replay before deciding what to do; never blindly replay with a new identifier.
 
