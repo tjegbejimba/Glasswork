@@ -553,7 +553,107 @@ public sealed partial class ResourceMutationService
         string? taskId,
         string? ifRevision,
         JsonElement fields,
-        bool preserveExistingUnknownSizes = false)
+        bool preserveExistingUnknownSizes = false) =>
+        TransactSingleTaskOperation(
+            mutationId,
+            taskId,
+            ifRevision,
+            "set_task_fields",
+            fields,
+            task => ApplyFields(task, fields, preserveExistingUnknownSizes));
+
+    public ResourceMutationOutcome AppendSubtask(
+        string? mutationId,
+        string? taskId,
+        string? ifRevision,
+        string title,
+        string? size)
+    {
+        var request = JsonSerializer.SerializeToElement(new { title, size });
+        return TransactSingleTaskOperation(
+            mutationId,
+            taskId,
+            ifRevision,
+            "append_subtask",
+            request,
+            task =>
+            {
+                TaskService.EnsureCanMutate(task);
+                if (string.IsNullOrWhiteSpace(title))
+                    return "Subtask title cannot be empty.";
+                if (!string.IsNullOrWhiteSpace(size) && !SizeBuckets.TryParse(size, out _))
+                    return "size must be quick, short, focus, deep, break_down, or null.";
+                task.Subtasks.Add(new SubTask { Text = title, Size = size });
+                return null;
+            });
+    }
+
+    public ResourceMutationOutcome UpdateSubtask(
+        string? mutationId,
+        string? taskId,
+        string? ifRevision,
+        int subtaskIndex,
+        ManagedSubtaskUpdate update)
+    {
+        ArgumentNullException.ThrowIfNull(update);
+        var request = JsonSerializer.SerializeToElement(new { subtask_index = subtaskIndex, update });
+        return TransactSingleTaskOperation(
+            mutationId,
+            taskId,
+            ifRevision,
+            "update_subtask",
+            request,
+            task =>
+            {
+                TaskService.EnsureCanMutate(task);
+                if (subtaskIndex < 0 || subtaskIndex >= task.Subtasks.Count)
+                    return $"Subtask index {subtaskIndex} out of range. Task has {task.Subtasks.Count} subtasks.";
+                if (update.HasStatus
+                    && update.Status is not null
+                    && update.Status is not ("todo" or "in_progress" or "blocked" or "done" or "dropped"))
+                    return $"Invalid status '{update.Status}'. Must be one of: todo, in_progress, blocked, done, dropped.";
+                var subtask = task.Subtasks[subtaskIndex];
+                var resultingStatus = update.HasStatus ? update.Status : subtask.Status;
+                var blocker = update.HasBlocker
+                    ? update.Blocker?.Trim()
+                    : subtask.Metadata.GetValueOrDefault("blocker");
+                if ((update.HasStatus || update.HasBlocker)
+                    && resultingStatus == "blocked"
+                    && string.IsNullOrWhiteSpace(blocker))
+                    return "A blocker reason is required when a Subtask is blocked.";
+                if (update.HasBlocker && resultingStatus != "blocked")
+                    return "A blocker reason can only be set on a blocked Subtask.";
+                if (update.HasSize
+                    && !string.IsNullOrWhiteSpace(update.Size)
+                    && !SizeBuckets.TryParse(update.Size, out _))
+                    return "size must be quick, short, focus, deep, break_down, or null.";
+
+                if (update.HasStatus)
+                {
+                    subtask.Status = update.Status;
+                    subtask.IsCompleted = update.Status is "done" or "dropped";
+                }
+                if (update.HasStatus && update.Status != "blocked")
+                    subtask.Metadata.Remove("blocker");
+                if (update.HasBlocker)
+                    subtask.Metadata["blocker"] = update.Blocker!.Trim();
+                if (update.HasTitle)
+                    subtask.Text = update.Title ?? string.Empty;
+                if (update.HasNotes)
+                    subtask.Notes = update.Notes ?? string.Empty;
+                if (update.HasSize)
+                    subtask.Size = SizeBuckets.NormalizeRaw(update.Size);
+                return null;
+            });
+    }
+
+    private ResourceMutationOutcome TransactSingleTaskOperation(
+        string? mutationId,
+        string? taskId,
+        string? ifRevision,
+        string operation,
+        JsonElement request,
+        Func<GlassworkTask, string?> apply)
     {
         var notifications = new HashSet<string>(StringComparer.Ordinal);
         ResourceMutationOutcome? result = null;
@@ -567,9 +667,9 @@ public sealed partial class ResourceMutationService
                     mutationId,
                     taskId,
                     ifRevision,
-                    "set_task_fields",
-                    fields,
-                    task => ApplyFields(task, fields, preserveExistingUnknownSizes),
+                    operation,
+                    request,
+                    apply,
                     notifications);
             }
         }

@@ -2802,11 +2802,55 @@ References [[{taskId}]].
         _vault.Save(task);
 
         // Act
-        var json = UpdateSubtask(task.Id, 0, """{ "status": "blocked" }""");
+        var json = UpdateSubtask(task.Id, 0, """{ "status": "blocked", "blocker": "Waiting for review" }""");
 
         // Assert
         var reloaded = _vault.Load(task.Id)!;
         Assert.AreEqual("blocked", reloaded.Subtasks[0].Status);
+        Assert.AreEqual("Waiting for review", reloaded.Subtasks[0].Metadata["blocker"]);
+    }
+
+    [TestMethod]
+    public void UpdateSubtask_StatusToBlockedRequiresBlockerReason()
+    {
+        var task = new GlassworkTask
+        {
+            Id = "test-task",
+            Title = "Task",
+            Subtasks = { new SubTask { Text = "Step", Status = "in_progress" } }
+        };
+        _vault.Save(task);
+
+        var result = JsonDocument.Parse(UpdateSubtask(task.Id, 0, """{ "status": "blocked" }"""));
+
+        Assert.AreEqual("invalid_blocker", result.RootElement.GetProperty("error").GetString());
+        Assert.AreEqual("in_progress", _vault.Load(task.Id)!.Subtasks[0].Status);
+    }
+
+    [TestMethod]
+    public void UpdateSubtask_LeavingBlockedStatusClearsBlockerMetadata()
+    {
+        var task = new GlassworkTask
+        {
+            Id = "test-task",
+            Title = "Task",
+            Subtasks =
+            {
+                new SubTask
+                {
+                    Text = "Blocked step",
+                    Status = "blocked",
+                    Metadata = new Dictionary<string, string> { ["blocker"] = "Waiting for review" },
+                }
+            }
+        };
+        _vault.Save(task);
+
+        UpdateSubtask(task.Id, 0, """{ "status": "in_progress" }""");
+
+        var reloaded = _vault.Load(task.Id)!;
+        Assert.AreEqual("in_progress", reloaded.Subtasks[0].Status);
+        Assert.IsFalse(reloaded.Subtasks[0].Metadata.ContainsKey("blocker"));
     }
 
     [TestMethod]

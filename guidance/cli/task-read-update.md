@@ -10,6 +10,8 @@ glasswork task read <task-id> [--vault <vault-root>] --json
 
 The result includes the selected Vault root and the Task's `resource_revision`. Use that revision as the write precondition. A Task ID is a Task identifier, not a path.
 
+For discovery, related Task context, Artifact/Backlink context, and guarded start/resume progress, load `glasswork guide task-start-resume`. MCP-only hosts can read `glasswork://guidance/task-start-resume`.
+
 ## Update Notes
 
 ```text

@@ -21,4 +21,9 @@ public sealed class AgentGuidanceResources
     [Description("Version-matched instructions for the supported Task-read and guarded Notes-update operations.")]
     public static string TaskReadUpdate() =>
         AgentGuideCatalog.Read("task-read-update")!;
+
+    [McpServerResource(UriTemplate = "glasswork://guidance/task-start-resume", Name = "Start or resume Task work", MimeType = "text/markdown")]
+    [Description("Version-matched instructions for Task discovery, context, and guarded start/resume progress operations.")]
+    public static string TaskStartResume() =>
+        AgentGuideCatalog.Read("task-start-resume")!;
 }

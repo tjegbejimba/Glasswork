@@ -1,13 +1,62 @@
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Globalization;
 using Glasswork.Core.Models;
 
 namespace Glasswork.Core.Services;
 
 public sealed record TaskNotesUpdate(string Value, bool Append);
 
+public sealed record ManagedTaskContext(
+    GlassworkTask Task,
+    IReadOnlyList<ManagedTaskArtifact> Artifacts,
+    IReadOnlyList<ManagedTaskContextNode> Subtasks,
+    IReadOnlyList<ManagedTaskBacklink> Backlinks);
+
+public sealed record ManagedTaskContextNode(
+    GlassworkTask Task,
+    IReadOnlyList<ManagedTaskArtifact> Artifacts,
+    IReadOnlyList<ManagedTaskContextNode> Subtasks);
+
+public sealed record ManagedTaskArtifact(
+    string Filename,
+    string Path,
+    string? Content,
+    string Kind,
+    long Size,
+    string Mtime,
+    bool Inline,
+    string? Reason,
+    string ResourceRevision);
+
+public sealed record ManagedTaskBacklink(
+    string SourcePath,
+    string SourceTitle,
+    string PageType);
+
 public sealed record ManagedTaskUpdateResult(
     ResourceMutationOutcome Mutation,
+    string[] UpdatedFields);
+
+public sealed record ManagedSubtaskUpdate(
+    bool HasStatus = false,
+    string? Status = null,
+    bool HasTitle = false,
+    string? Title = null,
+    bool HasNotes = false,
+    string? Notes = null,
+    bool HasSize = false,
+    string? Size = null,
+    bool HasBlocker = false,
+    string? Blocker = null);
+
+public sealed record ManagedSubtaskWriteResult(
+    string? ErrorCode,
+    string? ErrorMessage,
+    ResourceMutationOutcome? Mutation,
+    GlassworkTask? Task,
+    int? SubtaskIndex,
     string[] UpdatedFields);
 
 public sealed class ManagedTaskOperations
@@ -20,17 +69,65 @@ public sealed class ManagedTaskOperations
 
     private readonly VaultService _vault;
     private readonly ResourceMutationService _mutations;
+    private readonly string _vaultRoot;
 
-    public ManagedTaskOperations(VaultService vault, ResourceMutationService mutations)
+    public ManagedTaskOperations(VaultService vault, ResourceMutationService mutations, string? vaultRoot = null)
     {
         _vault = vault ?? throw new ArgumentNullException(nameof(vault));
         _mutations = mutations ?? throw new ArgumentNullException(nameof(mutations));
+        _vaultRoot = Path.GetFullPath(vaultRoot ?? VaultPathResolver.Resolve(vault.VaultPath).VaultRoot);
     }
 
     public GlassworkTask? ReadTask(string? taskId)
     {
         var safeId = TaskIdPolicy.Sanitize(taskId);
         return safeId is null ? null : _vault.Load(safeId);
+    }
+
+    public ManagedTaskContext? LoadContext(string? taskId, int depth = 1)
+        => LoadContext(taskId, depth, null);
+
+    public ManagedTaskContext? LoadContext(
+        string? taskId,
+        int depth,
+        Action<string, long>? recordPhase)
+    {
+        var safeId = TaskIdPolicy.Sanitize(taskId);
+        if (safeId is null)
+            return null;
+
+        var taskTimer = Stopwatch.StartNew();
+        var allTasks = _vault.LoadAll();
+        recordPhase?.Invoke("load_task", taskTimer.ElapsedMilliseconds);
+        var rootTask = allTasks.FirstOrDefault(task => string.Equals(task.Id, safeId, StringComparison.Ordinal));
+        if (rootTask is null)
+            return null;
+
+        var artifactsTimer = Stopwatch.StartNew();
+        var artifacts = LoadContextArtifacts(safeId);
+        recordPhase?.Invoke("load_artifacts", artifactsTimer.ElapsedMilliseconds);
+
+        var subtasksTimer = Stopwatch.StartNew();
+        var byParent = allTasks
+            .Where(task => !string.IsNullOrEmpty(task.Parent))
+            .GroupBy(task => task.Parent!, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.ToList(), StringComparer.Ordinal);
+        var visited = new HashSet<string>(StringComparer.Ordinal) { safeId };
+        var subtasks = BuildContextSubtasks(safeId, Math.Clamp(depth, 0, 3), byParent, visited);
+        recordPhase?.Invoke("load_subtasks", subtasksTimer.ElapsedMilliseconds);
+
+        var backlinksTimer = Stopwatch.StartNew();
+        var backlinkIndex = new BacklinkIndex();
+        backlinkIndex.Build(_vaultRoot);
+        var backlinks = backlinkIndex.GetBacklinks(safeId)
+            .Select(backlink => new ManagedTaskBacklink(
+                ToVaultRelative(backlink.LinkingPagePath),
+                backlink.LinkingPageTitle,
+                backlink.PageType.ToString().ToLowerInvariant()))
+            .ToArray();
+        recordPhase?.Invoke("load_backlinks", backlinksTimer.ElapsedMilliseconds);
+
+        return new ManagedTaskContext(rootTask, artifacts, subtasks, backlinks);
     }
 
     public ManagedTaskUpdateResult UpdateTask(
@@ -97,6 +194,317 @@ public sealed class ManagedTaskOperations
 
         return new ManagedTaskUpdateResult(mutation, OrderUpdatedFields(changedFields));
     }
+
+    public ManagedTaskUpdateResult UpdateTaskStatus(
+        string? taskId,
+        string? status,
+        string? mutationId,
+        string? ifRevision)
+    {
+        if (string.IsNullOrWhiteSpace(mutationId) || string.IsNullOrWhiteSpace(ifRevision))
+            return RejectedTaskUpdate(mutationId, ifRevision, "precondition_required", "mutation_id and if_revision are required.");
+
+        var safeId = TaskIdPolicy.Sanitize(taskId);
+        if (safeId is null)
+            return RejectedTaskUpdate(mutationId, ifRevision, "not_found", $"Task '{taskId}' not found.");
+
+        var task = _vault.Load(safeId);
+        if (task is null)
+            return RejectedTaskUpdate(mutationId, ifRevision, "not_found", $"Task '{taskId}' not found.");
+        if (task.IsCancelled)
+            return RejectedTaskUpdate(
+                mutationId,
+                ifRevision,
+                "validation_error",
+                "Cancelled tasks must be restored before they can be changed.");
+        if (task.IsBlocked && task.NeedsBlockerDetails)
+            return RejectedTaskUpdate(
+                mutationId,
+                ifRevision,
+                "validation_error",
+                "Blocked task needs blocker details before it can be changed.");
+
+        var normalizedStatus = status?.Trim().ToLowerInvariant() switch
+        {
+            "todo" => GlassworkTask.Statuses.Todo,
+            "doing" or GlassworkTask.Statuses.InProgress => GlassworkTask.Statuses.InProgress,
+            _ => null,
+        };
+        if (normalizedStatus is null)
+            return RejectedTaskUpdate(
+                mutationId,
+                ifRevision,
+                "validation_error",
+                "status must be todo, doing, or in-progress.");
+
+        var updatedFields = task.Status == normalizedStatus
+            ? []
+            : task.IsBlocked
+                ? new[] { "status", "blocked_reason", "blocked_at", "blocked_from_status" }
+                : new[] { "status" };
+        var fields = JsonSerializer.SerializeToElement(new Dictionary<string, string>
+        {
+            ["status"] = normalizedStatus,
+        });
+        var mutation = _mutations.TransactSingleTask(mutationId, safeId, ifRevision, fields);
+        return new ManagedTaskUpdateResult(mutation, OrderUpdatedFields(updatedFields));
+    }
+
+    public ManagedSubtaskWriteResult AddSubtask(
+        string? taskId,
+        string? title,
+        string? mutationId,
+        string? ifRevision,
+        string? size = null)
+    {
+        if (string.IsNullOrWhiteSpace(mutationId) || string.IsNullOrWhiteSpace(ifRevision))
+            return RejectedSubtaskWrite("precondition_required", "mutation_id and if_revision are required.");
+        if (string.IsNullOrWhiteSpace(title))
+            return RejectedSubtaskWrite("invalid_title", "Subtask title cannot be empty.");
+        if (ValidateSize(size) is { } sizeError)
+            return MutationValidation(mutationId, ifRevision, sizeError);
+
+        var safeId = TaskIdPolicy.Sanitize(taskId);
+        if (safeId is null)
+            return RejectedSubtaskWrite("not_found", $"Task '{taskId}' not found.");
+
+        var task = _vault.Load(safeId);
+        if (task is null)
+            return RejectedSubtaskWrite("not_found", $"Task '{taskId}' not found.");
+
+        var mutation = _mutations.AppendSubtask(
+            mutationId,
+            safeId,
+            ifRevision,
+            title,
+            size);
+        return new ManagedSubtaskWriteResult(
+            null,
+            null,
+            mutation,
+            _vault.Load(safeId),
+            null,
+            []);
+    }
+
+    public ManagedSubtaskWriteResult UpdateSubtask(
+        string? taskId,
+        int subtaskIndex,
+        ManagedSubtaskUpdate update,
+        string? mutationId,
+        string? ifRevision)
+    {
+        ArgumentNullException.ThrowIfNull(update);
+        if (string.IsNullOrWhiteSpace(mutationId) || string.IsNullOrWhiteSpace(ifRevision))
+            return RejectedSubtaskWrite("precondition_required", "mutation_id and if_revision are required.");
+
+        var safeId = TaskIdPolicy.Sanitize(taskId);
+        if (safeId is null)
+            return RejectedSubtaskWrite("not_found", $"Task '{taskId}' not found.");
+
+        var task = _vault.Load(safeId);
+        if (task is null)
+            return RejectedSubtaskWrite("not_found", $"Task '{taskId}' not found.");
+        if (subtaskIndex < 0 || subtaskIndex >= task.Subtasks.Count)
+            return RejectedSubtaskWrite(
+                "index_out_of_range",
+                $"Subtask index {subtaskIndex} out of range. Task has {task.Subtasks.Count} subtasks.");
+        if (update.HasSize && ValidateSize(update.Size) is { } sizeError)
+            return MutationValidation(mutationId, ifRevision, sizeError);
+
+        var subtask = task.Subtasks[subtaskIndex];
+        var updatedFields = new List<string>();
+        if (update.HasStatus)
+        {
+            var validStatuses = new[] { "todo", "in_progress", "blocked", "done", "dropped" };
+            if (update.Status is not null && !validStatuses.Contains(update.Status, StringComparer.Ordinal))
+                return RejectedSubtaskWrite(
+                    "invalid_status",
+                    $"Invalid status '{update.Status}'. Must be one of: {string.Join(", ", validStatuses)}.");
+
+            if (!EqualityComparer<string?>.Default.Equals(subtask.Status, update.Status))
+                updatedFields.Add("status");
+        }
+        var resultingStatus = update.HasStatus ? update.Status : subtask.Status;
+        var blocker = update.HasBlocker
+            ? update.Blocker?.Trim()
+            : subtask.Metadata.GetValueOrDefault("blocker");
+        if ((update.HasStatus || update.HasBlocker)
+            && resultingStatus == "blocked"
+            && string.IsNullOrWhiteSpace(blocker))
+            return RejectedSubtaskWrite("invalid_blocker", "A blocker reason is required when a Subtask is blocked.");
+        if (update.HasBlocker && resultingStatus != "blocked")
+            return RejectedSubtaskWrite("invalid_blocker", "A blocker reason can only be set on a blocked Subtask.");
+        if (update.HasBlocker
+            && !string.Equals(subtask.Metadata.GetValueOrDefault("blocker"), update.Blocker, StringComparison.Ordinal))
+            updatedFields.Add("blocker");
+        if (subtask.Status == "blocked" && resultingStatus != "blocked" && subtask.Metadata.ContainsKey("blocker"))
+            updatedFields.Add("blocker");
+
+        if (update.HasTitle)
+        {
+            if (!string.Equals(subtask.Text, update.Title ?? string.Empty, StringComparison.Ordinal))
+                updatedFields.Add("title");
+        }
+        if (update.HasNotes)
+        {
+            if (!string.Equals(subtask.Notes, update.Notes ?? string.Empty, StringComparison.Ordinal))
+                updatedFields.Add("notes");
+        }
+        if (update.HasSize)
+        {
+            if (!string.Equals(subtask.Size, SizeBuckets.NormalizeRaw(update.Size), StringComparison.Ordinal))
+                updatedFields.Add("size");
+        }
+
+        var mutation = _mutations.UpdateSubtask(
+            mutationId,
+            safeId,
+            ifRevision,
+            subtaskIndex,
+            update);
+        return new ManagedSubtaskWriteResult(
+            null,
+            null,
+            mutation,
+            _vault.Load(safeId),
+            subtaskIndex,
+            updatedFields.ToArray());
+    }
+
+    private static ManagedSubtaskWriteResult RejectedSubtaskWrite(string code, string message) =>
+        new(code, message, null, null, null, []);
+
+    private static ManagedTaskUpdateResult RejectedTaskUpdate(
+        string? mutationId,
+        string? ifRevision,
+        string outcome,
+        string message) =>
+        new(
+            new ResourceMutationOutcome(
+                mutationId ?? string.Empty,
+                outcome,
+                false,
+                ifRevision,
+                null,
+                null,
+                message),
+            []);
+
+    private static ManagedSubtaskWriteResult MutationValidation(
+        string mutationId,
+        string ifRevision,
+        string message) =>
+        new(
+            null,
+            null,
+            new ResourceMutationOutcome(mutationId, "validation_error", false, ifRevision, null, null, message),
+            null,
+            null,
+            []);
+
+    private static string? ValidateSize(string? size) =>
+        string.IsNullOrWhiteSpace(size) || SizeBuckets.TryParse(size, out _)
+            ? null
+            : "size must be quick, short, focus, deep, break_down, or null.";
+
+    private IReadOnlyList<ManagedTaskContextNode> BuildContextSubtasks(
+        string parentId,
+        int remainingDepth,
+        IReadOnlyDictionary<string, List<GlassworkTask>> byParent,
+        ISet<string> visited)
+    {
+        if (remainingDepth <= 0 || !byParent.TryGetValue(parentId, out var children))
+            return Array.Empty<ManagedTaskContextNode>();
+
+        var result = new List<ManagedTaskContextNode>(children.Count);
+        foreach (var child in children.OrderBy(task => task.Created).ThenBy(task => task.Id, StringComparer.Ordinal))
+        {
+            if (!visited.Add(child.Id))
+                continue;
+
+            result.Add(new ManagedTaskContextNode(
+                child,
+                LoadContextArtifacts(child.Id),
+                BuildContextSubtasks(child.Id, remainingDepth - 1, byParent, visited)));
+        }
+
+        return result;
+    }
+
+    private IReadOnlyList<ManagedTaskArtifact> LoadContextArtifacts(string taskId)
+    {
+        var artifactDirectory = Path.Combine(_vault.VaultPath, taskId + ".artifacts");
+        if (!Directory.Exists(artifactDirectory))
+            return Array.Empty<ManagedTaskArtifact>();
+
+        var artifacts = new List<ManagedTaskArtifact>();
+        foreach (var filePath in Directory.EnumerateFiles(artifactDirectory, "*", SearchOption.TopDirectoryOnly))
+        {
+            if (!ArtifactCommitPolicy.IsCommitted(filePath))
+                continue;
+
+            var filename = Path.GetFileName(filePath);
+            var kind = ArtifactKindResolver.Resolve(filePath);
+            var fileInfo = new FileInfo(filePath);
+            var bytes = File.ReadAllBytes(filePath);
+            var size = bytes.LongLength;
+            string? content = null;
+            string? reason = null;
+            var inline = false;
+
+            if ((kind == ArtifactKind.Markdown || kind == ArtifactKind.Text) && size <= ArtifactCaps.InlineTextBytes)
+            {
+                try
+                {
+                    content = System.Text.Encoding.UTF8.GetString(bytes);
+                    inline = true;
+                }
+                catch
+                {
+                    reason = "read_error";
+                }
+            }
+            else if (size > ArtifactCaps.InlineTextBytes)
+            {
+                reason = "over_cap";
+            }
+            else if (kind is ArtifactKind.Html or ArtifactKind.Image or ArtifactKind.Other)
+            {
+                reason = "binary";
+            }
+
+            artifacts.Add(new ManagedTaskArtifact(
+                filename,
+                NormalizeOutputPath($"{taskId}.artifacts/{filename}"),
+                content,
+                kind.ToString(),
+                size,
+                fileInfo.LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
+                inline,
+                reason,
+                ResourceMutationService.Revision(bytes)));
+        }
+
+        return artifacts
+            .OrderBy(artifact => artifact.Filename, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
+    private string ToVaultRelative(string path)
+    {
+        try
+        {
+            return NormalizeOutputPath(Path.GetRelativePath(_vaultRoot, path));
+        }
+        catch
+        {
+            return NormalizeOutputPath(path);
+        }
+    }
+
+    private static string NormalizeOutputPath(string path) =>
+        path.Replace(Path.DirectorySeparatorChar, '/').Replace(Path.AltDirectorySeparatorChar, '/');
 
     private static string[] OrderUpdatedFields(IEnumerable<string> updatedFields) =>
         updatedFields

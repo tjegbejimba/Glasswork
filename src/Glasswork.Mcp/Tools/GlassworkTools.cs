@@ -50,7 +50,7 @@ public sealed class GlassworkTools
         _search = new TaskSearchService(_vault);
         clock ??= TimeProvider.System.GetUtcNow;
         _mutations = new ResourceMutationService(_vaultPath, _vault, clock, faults);
-        _taskOperations = new ManagedTaskOperations(_vault, _mutations);
+        _taskOperations = new ManagedTaskOperations(_vault, _mutations, _vaultRoot);
         _timeProvider = new DelegateTimeProvider(clock);
         _taskQuery = new FreshVaultTaskQuery(_vault, _vaultRoot);
         _researchChangeLogs = new FileSystemResearchChangeLogStore(
@@ -690,41 +690,17 @@ public sealed class GlassworkTools
         using var scope = _logger?.BeginCall("add_subtask");
         try
         {
-            if (string.IsNullOrWhiteSpace(mutation_id) || string.IsNullOrWhiteSpace(if_revision))
-                return SerializePreconditionRequired(scope);
-
-            // Validate title
-            if (string.IsNullOrWhiteSpace(title))
+            var operationResult = _taskOperations.AddSubtask(task_id, title, mutation_id, if_revision, size);
+            if (operationResult.ErrorCode is not null)
             {
-                scope?.SetResult("invalid_title");
-                return JsonSerializer.Serialize(new ErrorResult("invalid_title", "Subtask title cannot be empty."));
-            }
-            if (ValidateSize(size, "size") is { } sizeError)
-                return SerializeMutationValidation(mutation_id, sizeError, if_revision);
-
-            var sanitizedId = SanitizeId(task_id);
-            if (sanitizedId is null)
-            {
-                scope?.SetResult("not_found");
-                return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
+                scope?.SetResult(operationResult.ErrorCode);
+                return JsonSerializer.Serialize(new ErrorResult(operationResult.ErrorCode, operationResult.ErrorMessage ?? operationResult.ErrorCode));
             }
 
-            var task = _vault.Load(sanitizedId);
-            if (task is null)
-            {
-                scope?.SetResult("not_found");
-                return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
-            }
-
-            task.Subtasks.Add(new SubTask { Text = title, Size = size });
-            var mutation = _mutations.TransactSingleTask(
-                mutation_id,
-                sanitizedId,
-                if_revision,
-                JsonSerializer.SerializeToElement(BuildMutationFields(task)));
+            var mutation = operationResult.Mutation!;
             if (mutation.Error is not null || mutation.Outcome is not ("applied" or "no_op"))
                 return SerializeMutationOutcome(mutation);
-            var updatedTask = task;
+            var updatedTask = operationResult.Task!;
 
             // Build response with updated subtask list
             var subtaskInfos = updatedTask.Subtasks
@@ -738,7 +714,7 @@ public sealed class GlassworkTools
 
             var result = new
             {
-                task_id = sanitizedId,
+                task_id = updatedTask.Id,
                 subtasks = subtaskInfos,
                 resource_revision = mutation.Task?.ResourceRevision
             };
@@ -1885,11 +1861,11 @@ public sealed class GlassworkTools
 
     [McpServerTool(Name = "update_subtask")]
     [ToolPrecondition(VaultPathReadablePrecondition.PreconditionName)]
-    [Description("Update an existing subtask (status, title, or notes). Only fields present in the fields object are written; omitted fields remain untouched.")]
+    [Description("Update an existing subtask. Only fields present in the fields object are written; omitted fields remain untouched.")]
     public string UpdateSubtask(
         [Description("Parent task ID.")] string task_id,
         [Description("Zero-based subtask index.")] int subtask_index,
-        [Description("Object containing fields to update: status (todo/done/blocked), title, notes, size. size accepts a raw string or null to clear.")] JsonElement fields,
+        [Description("Object containing fields to update: status (todo/in_progress/blocked/done/dropped), title, notes, size, blocker. Blocking a Subtask requires blocker text; changing status away from blocked clears it. size accepts a raw string or null to clear.")] JsonElement fields,
         [Description("Client-generated idempotency key.")] string? mutation_id,
         [Description("Resource Revision observed before the update.")] string? if_revision)
     {
@@ -1899,99 +1875,73 @@ public sealed class GlassworkTools
             if (string.IsNullOrWhiteSpace(mutation_id) || string.IsNullOrWhiteSpace(if_revision))
                 return SerializePreconditionRequired(scope);
 
-            var safeId = SanitizeId(task_id);
-            if (safeId is null)
-            {
-                scope?.SetResult("not_found");
-                return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
-            }
-
-            var task = _vault.Load(safeId);
-            if (task is null)
-            {
-                scope?.SetResult("not_found");
-                return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
-            }
-
-            if (subtask_index < 0 || subtask_index >= task.Subtasks.Count)
-            {
-                scope?.SetResult("index_out_of_range");
-                return JsonSerializer.Serialize(new ErrorResult(
-                    "index_out_of_range",
-                    $"Subtask index {subtask_index} out of range. Task has {task.Subtasks.Count} subtasks."));
-            }
-
             if (fields.ValueKind is not JsonValueKind.Object and not JsonValueKind.Null and not JsonValueKind.Undefined)
             {
                 scope?.SetResult("error");
                 return JsonSerializer.Serialize(new ErrorResult("invalid_fields", "fields must be a JSON object."));
             }
 
-            var subtask = task.Subtasks[subtask_index];
-            var updatedFields = new List<string>();
             var hasFields = fields.ValueKind == JsonValueKind.Object;
+            var update = new ManagedSubtaskUpdate();
 
             if (hasFields && fields.TryGetProperty("status", out var statusElement))
             {
                 if (!TryReadNullableString(statusElement, "status", out var value, out var error))
                     return SerializeInputError(scope, error!);
-
-                // Validate status value
-                var validStatuses = new[] { "todo", "in_progress", "blocked", "done", "dropped" };
-                if (value is not null && !validStatuses.Contains(value))
-                {
-                    scope?.SetResult("invalid_status");
-                    return JsonSerializer.Serialize(new ErrorResult(
-                        "invalid_status",
-                        $"Invalid status '{value}'. Must be one of: {string.Join(", ", validStatuses)}."));
-                }
-
-                UpdateIfChanged(subtask.Status, value, v => subtask.Status = v, "status", updatedFields);
-                
-                // Sync IsCompleted with status (matches UI behavior in SubtaskDetailDialog.xaml.cs:85)
-                var newIsCompleted = value is "done" or "dropped";
-                if (subtask.IsCompleted != newIsCompleted)
-                {
-                    subtask.IsCompleted = newIsCompleted;
-                }
+                update = update with { HasStatus = true, Status = value };
             }
 
             if (hasFields && fields.TryGetProperty("title", out var titleElement))
             {
                 if (!TryReadNullableString(titleElement, "title", out var value, out var error))
                     return SerializeInputError(scope, error!);
-                UpdateIfChanged(subtask.Text, value ?? string.Empty, v => subtask.Text = v, "title", updatedFields);
+                update = update with { HasTitle = true, Title = value };
             }
 
             if (hasFields && fields.TryGetProperty("notes", out var notesElement))
             {
                 if (!TryReadNullableString(notesElement, "notes", out var value, out var error))
                     return SerializeInputError(scope, error!);
-                UpdateIfChanged(subtask.Notes, value ?? string.Empty, v => subtask.Notes = v, "notes", updatedFields);
+                update = update with { HasNotes = true, Notes = value };
+            }
+
+            if (hasFields && fields.TryGetProperty("blocker", out var blockerElement))
+            {
+                if (!TryReadNullableString(blockerElement, "blocker", out var value, out var error))
+                    return SerializeInputError(scope, error!);
+                update = update with { HasBlocker = true, Blocker = value };
             }
 
             if (hasFields && fields.TryGetProperty("size", out var sizeElement))
             {
                 if (!TryReadNullableString(sizeElement, "size", out var value, out var error))
                     return SerializeInputError(scope, error!);
-                if (ValidateSize(value, "size") is { } sizeError)
-                    return SerializeMutationValidation(mutation_id, sizeError, if_revision);
-                UpdateIfChanged(subtask.Size, SizeBuckets.NormalizeRaw(value), v => subtask.Size = v, "size", updatedFields);
+                update = update with { HasSize = true, Size = value };
             }
 
-            var mutation = _mutations.TransactSingleTask(
+            var result = _taskOperations.UpdateSubtask(
+                task_id,
+                subtask_index,
+                update,
                 mutation_id,
-                safeId,
-                if_revision,
-                JsonSerializer.SerializeToElement(BuildMutationFields(task)));
+                if_revision);
+            if (result.ErrorCode is not null)
+            {
+                scope?.SetResult(result.ErrorCode);
+                return JsonSerializer.Serialize(new ErrorResult(result.ErrorCode, result.ErrorMessage ?? result.ErrorCode));
+            }
+
+            var mutation = result.Mutation!;
             if (mutation.Error is not null || mutation.Outcome is not ("applied" or "no_op"))
                 return SerializeMutationOutcome(mutation);
+            var updatedTask = result.Task!;
+            var subtask = updatedTask.Subtasks[subtask_index];
 
             return JsonSerializer.Serialize(new
             {
-                task_id = safeId,
+                task_id = updatedTask.Id,
                 subtask_index,
-                updated_fields = updatedFields.ToArray(),
+                updated_fields = result.UpdatedFields,
                 resource_revision = mutation.Task?.ResourceRevision,
                 subtask = new
                 {
@@ -1999,7 +1949,8 @@ public sealed class GlassworkTools
                     status = subtask.Status,
                     notes = subtask.Notes,
                     size = subtask.Size,
-                    is_completed = subtask.IsCompleted
+                    is_completed = subtask.IsCompleted,
+                    blocker = subtask.Metadata.GetValueOrDefault("blocker")
                 }
             });
         }
@@ -2359,68 +2310,27 @@ public sealed class GlassworkTools
         using var scope = _logger?.BeginCall("load_context");
         try
         {
-            var clampedDepth = Math.Max(0, Math.Min(3, depth));
-
-            var safeId = SanitizeId(task_id);
-            if (safeId is null)
+            var context = _taskOperations.LoadContext(
+                task_id,
+                depth,
+                (phase, elapsedMilliseconds) => scope?.RecordPhase(phase, elapsedMilliseconds));
+            if (context is null)
             {
                 scope?.SetResult("not_found");
                 return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
             }
 
-            // Phase: load_task — single Load for the root, full LoadAll for the BFS lookup.
-            var taskSw = Stopwatch.StartNew();
-            var rootTask = _vault.Load(safeId);
-            if (rootTask is null)
-            {
-                scope?.RecordPhase("load_task", taskSw.ElapsedMilliseconds);
-                scope?.SetResult("not_found");
-                return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
-            }
-
-            var all = _vault.LoadAll();
-            var byParent = all
-                .Where(t => !string.IsNullOrEmpty(t.Parent))
-                .GroupBy(t => t.Parent!, StringComparer.Ordinal)
-                .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
-            scope?.RecordPhase("load_task", taskSw.ElapsedMilliseconds);
-
-            // Phase: load_artifacts — for the root only; recursive snapshots load
-            // their own artifacts inside BuildSubtree but the timing here covers
-            // the root's pass which is the single largest contributor in the
-            // common (leaf) case.
-            var artifactsSw = Stopwatch.StartNew();
-            var rootArtifacts = LoadArtifactsWithBodies(safeId);
-            scope?.RecordPhase("load_artifacts", artifactsSw.ElapsedMilliseconds);
-
-            // Phase: load_subtasks — BFS-style recursion bounded by clampedDepth
-            // and a visited set to keep cycles from blowing the stack.
-            var subtasksSw = Stopwatch.StartNew();
-            var visited = new HashSet<string>(StringComparer.Ordinal) { safeId };
-            var subtasks = BuildSubtrees(safeId, clampedDepth, byParent, visited);
-            scope?.RecordPhase("load_subtasks", subtasksSw.ElapsedMilliseconds);
-
-            // Phase: load_backlinks — fresh build per call (ADR 0007 §6 stateless).
-            // Built against the *vault root*, not _vaultPath (which is wiki/todo).
-            var backlinksSw = Stopwatch.StartNew();
-            var backlinkIndex = new BacklinkIndex();
-            backlinkIndex.Build(_vaultRoot);
-            var backlinks = backlinkIndex
-                .GetBacklinks(safeId)
-                .Select(b => new BacklinkInfo(
-                    SourcePath: ToVaultRelative(b.LinkingPagePath),
-                    SourceTitle: b.LinkingPageTitle,
-                    PageType: b.PageType.ToString().ToLowerInvariant()))
+            var subtasks = context.Subtasks.Select(ToLoadContextSubtree).ToList();
+            var backlinks = context.Backlinks
+                .Select(backlink => new BacklinkInfo(backlink.SourcePath, backlink.SourceTitle, backlink.PageType))
                 .ToList();
-            scope?.RecordPhase("load_backlinks", backlinksSw.ElapsedMilliseconds);
-
             scope?.SetCount("subtask_count", CountSubtree(subtasks));
-            scope?.SetCount("artifact_count", rootArtifacts.Count);
+            scope?.SetCount("artifact_count", context.Artifacts.Count);
             scope?.SetCount("backlink_count", backlinks.Count);
 
             var result = new LoadContextResult(
-                Task: BuildTaskCore(rootTask),
-                Artifacts: rootArtifacts,
+                Task: BuildTaskCore(context.Task),
+                Artifacts: context.Artifacts.Select(ToArtifactWithBody).ToList(),
                 Subtasks: subtasks,
                 Backlinks: backlinks);
 
@@ -2432,6 +2342,24 @@ public sealed class GlassworkTools
             throw;
         }
     }
+
+    private LoadContextSubtree ToLoadContextSubtree(ManagedTaskContextNode node) =>
+        new(
+            BuildTaskCore(node.Task),
+            node.Artifacts.Select(ToArtifactWithBody).ToList(),
+            node.Subtasks.Select(ToLoadContextSubtree).ToList());
+
+    private static ArtifactWithBody ToArtifactWithBody(ManagedTaskArtifact artifact) =>
+        new(
+            artifact.Filename,
+            artifact.Path,
+            artifact.Content,
+            artifact.Kind,
+            artifact.Size,
+            artifact.Mtime,
+            artifact.Inline,
+            artifact.Reason,
+            artifact.ResourceRevision);
 
     [McpServerTool(Name = "list_backlinks")]
     [ToolPrecondition(VaultPathReadablePrecondition.PreconditionName)]
@@ -2482,99 +2410,6 @@ public sealed class GlassworkTools
         _ => "other",
     };
 
-    private List<LoadContextSubtree> BuildSubtrees(
-        string parentId,
-        int remainingDepth,
-        Dictionary<string, List<GlassworkTask>> byParent,
-        HashSet<string> visited)
-    {
-        if (remainingDepth <= 0) return new List<LoadContextSubtree>();
-        if (!byParent.TryGetValue(parentId, out var children)) return new List<LoadContextSubtree>();
-
-        var result = new List<LoadContextSubtree>(children.Count);
-        foreach (var child in children.OrderBy(c => c.Created).ThenBy(c => c.Id, StringComparer.Ordinal))
-        {
-            if (!visited.Add(child.Id)) continue; // cycle guard
-
-            var artifacts = LoadArtifactsWithBodies(child.Id);
-            var grandchildren = BuildSubtrees(child.Id, remainingDepth - 1, byParent, visited);
-
-            result.Add(new LoadContextSubtree(
-                Task: BuildTaskCore(child),
-                Artifacts: artifacts,
-                Subtasks: grandchildren));
-        }
-        return result;
-    }
-
-    private List<ArtifactWithBody> LoadArtifactsWithBodies(string safeId)
-    {
-        var artifactFolder = Path.Combine(_vaultPath, safeId + ".artifacts");
-        var artifacts = new List<ArtifactWithBody>();
-        if (!Directory.Exists(artifactFolder)) return artifacts;
-
-        // Multi-format loading: scan all files, filter by IsCommitted, resolve kind,
-        // inline only Markdown/Text under cap.
-        foreach (var filePath in Directory.EnumerateFiles(artifactFolder, "*", SearchOption.TopDirectoryOnly))
-        {
-            var filename = Path.GetFileName(filePath);
-            
-            // Skip non-artifact files (dotfiles, .tmp, OS junk)
-            if (!ArtifactCommitPolicy.IsCommitted(filePath)) continue;
-            
-            var kind = ArtifactKindResolver.Resolve(filePath);
-            var fileInfo = new FileInfo(filePath);
-            var artifactBytes = File.ReadAllBytes(filePath);
-            var size = fileInfo.Length;
-            
-            string? content = null;
-            bool inline = false;
-            string? reason = null;
-            
-            // Inline text artifacts under cap; everything else by-reference
-            if ((kind == ArtifactKind.Markdown || kind == ArtifactKind.Text) && size <= ArtifactCaps.InlineTextBytes)
-            {
-                try
-                {
-                    content = Encoding.UTF8.GetString(artifactBytes);
-                    inline = true;
-                }
-                catch
-                {
-                    // Read error → by-reference with error reason
-                    inline = false;
-                    reason = "read_error";
-                }
-            }
-            else
-            {
-                // By-reference: no content
-                inline = false;
-                if (size > ArtifactCaps.InlineTextBytes)
-                {
-                    reason = "over_cap";
-                }
-                else if (kind == ArtifactKind.Html || kind == ArtifactKind.Image || kind == ArtifactKind.Other)
-                {
-                    reason = "binary";
-                }
-            }
-            
-            artifacts.Add(new ArtifactWithBody(
-                Filename: filename,
-                Path: TodoRelativeArtifactPath(safeId, filename),
-                Content: content,
-                Kind: kind.ToString(),
-                Size: size,
-                Mtime: fileInfo.LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ"),
-                Inline: inline,
-                Reason: reason,
-                ResourceRevision: ResourceMutationService.Revision(artifactBytes)));
-        }
-        artifacts.Sort((a, b) => string.Compare(a.Filename, b.Filename, StringComparison.OrdinalIgnoreCase));
-        return artifacts;
-    }
-
     private TaskCore BuildTaskCore(GlassworkTask task) => new(
         Id: task.Id,
         Title: task.Title,
@@ -2582,7 +2417,16 @@ public sealed class GlassworkTools
         ParentId: task.Parent,
         Description: task.Description,
         Notes: task.Notes,
-        ResourceRevision: ResourceRevision(task.Id),
+        ResourceRevision: ManagedResourceRevision(task),
+        BlockedBy: task.BlockedBy.ToArray(),
+        Links: task.Links.Select(link => new TaskCoreLink(link.Type, link.Value, link.Label)).ToArray(),
+        Subtasks: task.Subtasks.Select(subtask => new TaskCoreSubtask(
+            subtask.Text,
+            subtask.IsCompleted,
+            subtask.Status,
+            subtask.Notes,
+            subtask.Size,
+            subtask.Metadata)).ToArray(),
         Size: task.Size,
         CancelledAt: task.CancelledAt?.UtcDateTime.ToString("O", CultureInfo.InvariantCulture),
         CancellationReason: task.CancellationReason,
@@ -3263,6 +3107,9 @@ public sealed class GlassworkTools
         [property: JsonPropertyName("description")] string Description,
         [property: JsonPropertyName("notes")] string Notes,
         [property: JsonPropertyName("resource_revision")] string ResourceRevision,
+        [property: JsonPropertyName("blocked_by")] string[] BlockedBy,
+        [property: JsonPropertyName("links")] TaskCoreLink[] Links,
+        [property: JsonPropertyName("subtasks")] TaskCoreSubtask[] Subtasks,
         [property: JsonPropertyName("size"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Size = null,
         [property: JsonPropertyName("cancelled_at"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CancelledAt = null,
         [property: JsonPropertyName("cancellation_reason"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CancellationReason = null,
@@ -3270,6 +3117,19 @@ public sealed class GlassworkTools
         [property: JsonPropertyName("blocked_at"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? BlockedAt = null,
         [property: JsonPropertyName("blocked_from_status"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? BlockedFromStatus = null,
         [property: JsonPropertyName("needs_blocker_details"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? NeedsBlockerDetails = null);
+
+    private sealed record TaskCoreLink(
+        [property: JsonPropertyName("type")] string Type,
+        [property: JsonPropertyName("value")] string Value,
+        [property: JsonPropertyName("label"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Label);
+
+    private sealed record TaskCoreSubtask(
+        [property: JsonPropertyName("text")] string Text,
+        [property: JsonPropertyName("is_completed")] bool IsCompleted,
+        [property: JsonPropertyName("status"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Status,
+        [property: JsonPropertyName("notes")] string Notes,
+        [property: JsonPropertyName("size"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Size,
+        [property: JsonPropertyName("metadata")] IReadOnlyDictionary<string, string> Metadata);
 
     private sealed record ArtifactWithBody(
         [property: JsonPropertyName("filename")] string Filename,

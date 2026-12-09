@@ -52,6 +52,7 @@ public sealed class AgentGuidanceResourceProcessTests
                     "glasswork://guidance/manifest",
                     "glasswork://guidance/bootstrap",
                     "glasswork://guidance/task-read-update",
+                    "glasswork://guidance/task-start-resume",
                 },
                 resources);
 
@@ -62,9 +63,13 @@ public sealed class AgentGuidanceResourceProcessTests
             StringAssert.Contains(taskGuide, "resource-revision");
             StringAssert.Contains(taskGuide, "--mutation-id");
             var manifest = await ReadResourceAsync(process, 5, "glasswork://guidance/manifest");
+            var startResumeGuide = await ReadResourceAsync(process, 6, "glasswork://guidance/task-start-resume");
+            StringAssert.Contains(startResumeGuide, "glasswork task context");
+            StringAssert.Contains(startResumeGuide, "Resuming does not recreate completed Subtasks");
             using var manifestDocument = JsonDocument.Parse(manifest);
             Assert.AreEqual("glasswork-mcp", manifestDocument.RootElement.GetProperty("provider").GetString());
             StringAssert.Contains(manifestDocument.RootElement.GetProperty("guides").ToString(), "task-read-update");
+            StringAssert.Contains(manifestDocument.RootElement.GetProperty("guides").ToString(), "task-start-resume");
             Assert.IsTrue(
                 manifestDocument.RootElement.GetProperty("version").GetString()!.StartsWith(serverVersion!, StringComparison.Ordinal),
                 "The guidance manifest must identify the MCP server build that supplied it.");

@@ -54,21 +54,21 @@ The app is intentionally single-user and agentic by design: the Vault remains th
 > [!NOTE]
 > Glasswork treats agents as first-class collaborators. Agents can read task context, add Artifacts, search prior work, and plan My Day without rewriting arbitrary task files directly.
 
-The companion [`glasswork-mcp`](src/Glasswork.Mcp/README.md) server exposes typed tools over stdio. The cross-platform `glasswork` .NET tool provides a bounded CLI surface for Task reads and guarded Notes updates; it uses the shared Core operation boundary and does not require the Windows app or an MCP process.
+The companion [`glasswork-mcp`](src/Glasswork.Mcp/README.md) server exposes typed tools over stdio. The cross-platform `glasswork` .NET tool provides Task discovery, context reads, and guarded Task/Notes/Subtask progress operations; it uses the shared Core operation boundary and does not require the Windows app or an MCP process.
 
 Build and install the CLI package from a local feed:
 
 ```powershell
 dotnet pack src\Glasswork.Cli\Glasswork.Cli.csproj -o .artifacts\packages
-dotnet tool install --tool-path .artifacts\tools --add-source .artifacts\packages glasswork-cli --version 0.1.0
+dotnet tool install --tool-path .artifacts\tools --add-source .artifacts\packages glasswork-cli --version 0.2.0
 .artifacts\tools\glasswork.exe --help
 ```
 
-`glasswork --help`, `glasswork --version`, `glasswork capabilities`, and `glasswork guide bootstrap` do not require a Vault. The installed CLI packages the canonical guides from [`guidance/cli/`](guidance/cli/); `glasswork guide manifest` reports the CLI version that supplies them. The MCP server exposes those same authored guides as read-only resources at `glasswork://guidance/manifest`, `glasswork://guidance/bootstrap`, and `glasswork://guidance/task-read-update`; its manifest identifies the MCP server version supplying them.
+`glasswork --help`, `glasswork --version`, `glasswork capabilities`, and guide retrieval do not require a Vault. The installed CLI packages the canonical guides from [`guidance/cli/`](guidance/cli/); `glasswork guide manifest` reports the CLI version that supplies them. The MCP server exposes those same authored guides as read-only resources at `glasswork://guidance/manifest`, `glasswork://guidance/bootstrap`, `glasswork://guidance/task-read-update`, and `glasswork://guidance/task-start-resume`; its manifest identifies the MCP server version supplying them.
 
 The canonical thin `glasswork` skill is [`.github/skills/glasswork/SKILL.md`](.github/skills/glasswork/SKILL.md). Install or deliberately update a personal copy with `pwsh -File scripts\Install-GlassworkSkill.ps1`; existing copies are not overwritten unless `-Force` is supplied.
 
-The CLI currently reports only `task.read`, `task.notes.update`, and `vault.resolve`. It does not claim support for the larger Glasswork workflows or other MCP operations.
+The CLI reports its supported discovery, context, read, Notes, Task-status, and Subtask progress operations through `glasswork capabilities --json`. Every existing-resource write requires its observed Resource Revision and a unique mutation ID; see the packaged workflow guides before using them.
 
 | Tool | Purpose |
 | --- | --- |
