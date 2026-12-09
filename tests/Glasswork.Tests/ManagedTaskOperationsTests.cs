@@ -230,6 +230,206 @@ public class ManagedTaskOperationsTests
     }
 
     [TestMethod]
+    public void AddArtifact_UsesManagedPreconditionsAndSupportsGuardedRetrieval()
+    {
+        _vault.Save(new GlassworkTask { Id = "wrap-artifact", Title = "Wrap artifact" });
+
+        var created = _operations.AddArtifact(
+            "wrap-artifact",
+            "handoff.md",
+            "# Handoff\n\nUseful result.",
+            "artifact-create",
+            ifAbsent: true,
+            ifRevision: null,
+            mode: "create");
+
+        Assert.AreEqual("applied", created.Mutation!.Outcome);
+        Assert.AreEqual("Markdown", created.Kind);
+        Assert.AreEqual("wrap-artifact.artifacts/handoff.md", created.Path);
+        Assert.AreEqual("# Handoff\n\nUseful result.", File.ReadAllText(
+            Path.Combine(_vaultPath, "wrap-artifact.artifacts", "handoff.md")));
+
+        var read = _operations.ReadArtifact("wrap-artifact", "handoff.md");
+        Assert.IsNull(read.ErrorCode);
+        Assert.AreEqual("# Handoff\n\nUseful result.", read.Content);
+        Assert.AreEqual(created.Mutation.CurrentRevision, read.ResourceRevision);
+
+        var replay = _operations.AddArtifact(
+            "wrap-artifact",
+            "handoff.md",
+            "# Handoff\n\nUseful result.",
+            "artifact-create",
+            ifAbsent: true,
+            ifRevision: null,
+            mode: "create");
+        Assert.IsTrue(replay.Mutation!.Replayed);
+
+        var changedReplay = _operations.AddArtifact(
+            "wrap-artifact",
+            "handoff.md",
+            "Changed content",
+            "artifact-create",
+            ifAbsent: true,
+            ifRevision: null,
+            mode: "create");
+        Assert.AreEqual("mutation_id_reused", changedReplay.Mutation!.Outcome);
+
+        var duplicate = _operations.AddArtifact(
+            "wrap-artifact",
+            "handoff.md",
+            "Replacement",
+            "artifact-duplicate",
+            ifAbsent: true,
+            ifRevision: null,
+            mode: "create");
+        Assert.AreEqual("conflict", duplicate.Mutation!.Outcome);
+        Assert.AreEqual("# Handoff\n\nUseful result.", read.Content);
+    }
+
+    [TestMethod]
+    public void AddArtifact_RejectsUnconditionalOverwriteAndUnsafeOrBinaryPaths()
+    {
+        _vault.Save(new GlassworkTask { Id = "wrap-artifact-guards", Title = "Artifact guards" });
+        var created = _operations.AddArtifact(
+            "wrap-artifact-guards",
+            "plan.txt",
+            "Original",
+            "artifact-guard-create",
+            ifAbsent: true,
+            ifRevision: null,
+            mode: "create");
+        Assert.AreEqual("applied", created.Mutation!.Outcome);
+
+        var unsafeOverwrite = _operations.AddArtifact(
+            "wrap-artifact-guards",
+            "plan.txt",
+            "Not allowed",
+            "artifact-unsafe-overwrite",
+            ifAbsent: true,
+            ifRevision: null,
+            mode: "overwrite");
+        Assert.AreEqual("precondition_required", unsafeOverwrite.Mutation!.Outcome);
+
+        var traversal = _operations.ReadArtifact("wrap-artifact-guards", "..\\outside.md");
+        Assert.AreEqual("path_traversal", traversal.ErrorCode);
+
+        var binary = _operations.AddArtifact(
+            "wrap-artifact-guards",
+            "image.png",
+            "not binary",
+            "artifact-binary",
+            ifAbsent: true,
+            ifRevision: null,
+            mode: "create");
+        Assert.AreEqual("invalid_filename", binary.ErrorCode);
+        Assert.AreEqual("Original", File.ReadAllText(
+            Path.Combine(_vaultPath, "wrap-artifact-guards.artifacts", "plan.txt")));
+    }
+
+    [TestMethod]
+    public void CompleteTask_MarksTaskDoneWithoutMovingItOrChangingUnrelatedContent()
+    {
+        _vault.Save(new GlassworkTask
+        {
+            Id = "wrap-complete",
+            Title = "Wrap complete",
+            Description = "Stable Description",
+            Notes = "Earlier progress",
+            Subtasks =
+            [
+                new SubTask { Text = "Finished step", Status = "done", IsCompleted = true },
+                new SubTask { Text = "Keep this unfinished step", Status = "in_progress" },
+            ],
+        });
+        var observed = _operations.ReadTask("wrap-complete")!;
+
+        var completion = _operations.CompleteTask(
+            observed.Id,
+            "wrap-completion",
+            observed.ResourceRevision);
+
+        Assert.AreEqual("applied", completion.Mutation.Outcome);
+        Assert.AreEqual("wrap-complete.md", completion.Path);
+        Assert.IsTrue(File.Exists(Path.Combine(_vaultPath, "wrap-complete.md")));
+        Assert.IsFalse(File.Exists(Path.Combine(_vaultPath, "done", "wrap-complete.md")));
+
+        var updated = _operations.ReadTask("wrap-complete")!;
+        Assert.AreEqual(GlassworkTask.Statuses.Done, updated.Status);
+        Assert.IsNotNull(updated.CompletedAt);
+        Assert.AreEqual("Stable Description", updated.Description);
+        Assert.AreEqual("Earlier progress", updated.Notes);
+        Assert.AreEqual("Finished step", updated.Subtasks[0].Text);
+        Assert.AreEqual("Keep this unfinished step", updated.Subtasks[1].Text);
+
+        var replay = _operations.CompleteTask(
+            observed.Id,
+            "wrap-completion",
+            observed.ResourceRevision);
+        Assert.IsTrue(replay.Mutation.Replayed);
+        Assert.AreEqual(completion.Path, replay.Path);
+    }
+
+    [TestMethod]
+    public void CompleteTask_RejectsStaleRevisionWithoutReplacingNewerNotes()
+    {
+        _vault.Save(new GlassworkTask
+        {
+            Id = "stale-wrap-complete",
+            Title = "Stale wrap completion",
+            Notes = "Original Notes",
+        });
+        var observed = _operations.ReadTask("stale-wrap-complete")!;
+        var changed = _operations.ReadTask("stale-wrap-complete")!;
+        changed.Notes = "Newer Notes";
+        _vault.Save(changed);
+
+        var result = _operations.CompleteTask(
+            observed.Id,
+            "stale-wrap-completion",
+            observed.ResourceRevision);
+
+        Assert.AreEqual("conflict", result.Mutation.Outcome);
+        Assert.AreEqual("Newer Notes", _operations.ReadTask(observed.Id)!.Notes);
+        Assert.AreEqual(GlassworkTask.Statuses.Todo, _operations.ReadTask(observed.Id)!.Status);
+    }
+
+    [TestMethod]
+    public void CompleteTask_RejectsCancelledAndMalformedBlockedTasks()
+    {
+        _vault.Save(new GlassworkTask
+        {
+            Id = "cancelled-wrap",
+            Title = "Cancelled wrap",
+            Status = GlassworkTask.Statuses.Cancelled,
+            CancelledAt = DateTimeOffset.UtcNow,
+            CancellationReason = "Abandoned",
+        });
+        _vault.Save(new GlassworkTask
+        {
+            Id = "incomplete-blocker-wrap",
+            Title = "Incomplete blocker wrap",
+            Status = GlassworkTask.Statuses.Blocked,
+        });
+
+        var cancelled = _operations.ReadTask("cancelled-wrap")!;
+        var blocked = _operations.ReadTask("incomplete-blocker-wrap")!;
+
+        var cancelledResult = _operations.CompleteTask(
+            cancelled.Id,
+            "complete-cancelled",
+            cancelled.ResourceRevision);
+        var blockedResult = _operations.CompleteTask(
+            blocked.Id,
+            "complete-incomplete-blocker",
+            blocked.ResourceRevision);
+
+        Assert.AreEqual("validation_error", cancelledResult.Mutation.Outcome);
+        Assert.AreEqual("validation_error", blockedResult.Mutation.Outcome);
+        Assert.AreEqual(GlassworkTask.Statuses.Cancelled, _operations.ReadTask(cancelled.Id)!.Status);
+        Assert.AreEqual(GlassworkTask.Statuses.Blocked, _operations.ReadTask(blocked.Id)!.Status);
+    }
+
+    [TestMethod]
     public void UpdateTaskStatus_PreservesTaskContentAndReplaysWithoutResettingProgress()
     {
         _vault.Save(new GlassworkTask

@@ -405,6 +405,14 @@ public sealed partial class ResourceMutationService
         }
     }
 
+    public byte[]? ReadTaskOwnedFile(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        _vault.RunManagedRecovery();
+        using (VaultScopedCoordinator.EnterShared(_vaultPath))
+            return _vault.TryReadOwnedBytesUnsafe(path);
+    }
+
     public ResourceMutationOutcome CommitTaskOwnedFileConditional(
             string path,
             byte[] content,
@@ -424,9 +432,12 @@ public sealed partial class ResourceMutationService
                 var state = ReadState();
                 Prune(state);
 
+                var validPreconditionShape = !overwrite
+                    ? ifAbsent == true && string.IsNullOrWhiteSpace(expectedRevision)
+                    : (ifAbsent == true && string.IsNullOrWhiteSpace(expectedRevision))
+                      || (ifAbsent is null && !string.IsNullOrWhiteSpace(expectedRevision));
                 if (string.IsNullOrWhiteSpace(mutationId)
-                    || (overwrite && current is not null && string.IsNullOrWhiteSpace(expectedRevision))
-                    || (!overwrite && ifAbsent != true))
+                    || !validPreconditionShape)
                     return new ResourceMutationOutcome(
                         mutationId ?? string.Empty, "precondition_required", false, expectedRevision,
                         current is null ? null : Revision(current), null,
@@ -442,6 +453,12 @@ public sealed partial class ResourceMutationService
                 }
 
                 var currentRevision = current is null ? null : Revision(current);
+                if (overwrite && ((current is null && ifAbsent != true)
+                    || (current is not null && string.IsNullOrWhiteSpace(expectedRevision))))
+                    return new ResourceMutationOutcome(
+                        mutationId, "precondition_required", false, expectedRevision,
+                        currentRevision, null,
+                        "Creating an artifact requires if_absent: true; replacing an existing artifact requires if_revision.");
                 if (!overwrite && current is not null)
                     return Record(state, mutationId, hash, new ResourceMutationOutcome(
                         mutationId, "conflict", false, null, currentRevision, null,

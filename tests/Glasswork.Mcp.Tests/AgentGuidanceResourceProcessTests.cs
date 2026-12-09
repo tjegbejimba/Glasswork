@@ -53,6 +53,7 @@ public sealed class AgentGuidanceResourceProcessTests
                     "glasswork://guidance/bootstrap",
                     "glasswork://guidance/task-read-update",
                     "glasswork://guidance/task-start-resume",
+                    "glasswork://guidance/wrap-up",
                     "glasswork://guidance/sprint-import",
                     "glasswork://guidance/plan-my-day",
                 },
@@ -62,6 +63,7 @@ public sealed class AgentGuidanceResourceProcessTests
             StringAssert.Contains(bootstrap, "Prefer the installed `glasswork` CLI");
             StringAssert.Contains(bootstrap, "glasswork task read");
             StringAssert.Contains(bootstrap, "glasswork://guidance/sprint-import");
+            StringAssert.Contains(bootstrap, "glasswork://guidance/wrap-up");
             var taskGuide = await ReadResourceAsync(process, 4, "glasswork://guidance/task-read-update");
             StringAssert.Contains(taskGuide, "resource-revision");
             StringAssert.Contains(taskGuide, "--mutation-id");
@@ -73,17 +75,21 @@ public sealed class AgentGuidanceResourceProcessTests
             var startResumeGuide = await ReadResourceAsync(process, 6, "glasswork://guidance/task-start-resume");
             StringAssert.Contains(startResumeGuide, "glasswork task context");
             StringAssert.Contains(startResumeGuide, "Resuming does not recreate completed Subtasks");
-            var manifest = await ReadResourceAsync(process, 7, "glasswork://guidance/manifest");
+            var wrapUpGuide = await ReadResourceAsync(process, 7, "glasswork://guidance/wrap-up");
+            StringAssert.Contains(wrapUpGuide, "does **not** move the Task into `done/`");
+            StringAssert.Contains(wrapUpGuide, "Task/Artifact Markdown directly");
+            var manifest = await ReadResourceAsync(process, 8, "glasswork://guidance/manifest");
             using var manifestDocument = JsonDocument.Parse(manifest);
             Assert.AreEqual("glasswork-mcp", manifestDocument.RootElement.GetProperty("provider").GetString());
             StringAssert.Contains(manifestDocument.RootElement.GetProperty("guides").ToString(), "task-read-update");
             StringAssert.Contains(manifestDocument.RootElement.GetProperty("guides").ToString(), "task-start-resume");
+            StringAssert.Contains(manifestDocument.RootElement.GetProperty("guides").ToString(), "wrap-up");
             StringAssert.Contains(manifestDocument.RootElement.GetProperty("guides").ToString(), "sprint-import");
             StringAssert.Contains(manifestDocument.RootElement.GetProperty("guides").ToString(), "plan-my-day");
             Assert.IsTrue(
                 manifestDocument.RootElement.GetProperty("version").GetString()!.StartsWith(serverVersion!, StringComparison.Ordinal),
                 "The guidance manifest must identify the MCP server build that supplied it.");
-            var planningGuide = await ReadResourceAsync(process, 8, "glasswork://guidance/plan-my-day");
+            var planningGuide = await ReadResourceAsync(process, 9, "glasswork://guidance/plan-my-day");
             StringAssert.Contains(planningGuide, "Microsoft 365 access remains in the host's existing Work IQ/Microsoft 365 tools");
             StringAssert.Contains(planningGuide, "glasswork task my-day-set");
             StringAssert.Contains(planningGuide, "Guarded autopilot");

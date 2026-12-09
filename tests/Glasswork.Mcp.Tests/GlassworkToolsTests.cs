@@ -1369,7 +1369,8 @@ public class GlassworkToolsTests
         var json = _tools.AddArtifact(taskId, "plan.md", "v2", mode: "overwrite");
         var doc = JsonDocument.Parse(json);
 
-        var path = doc.RootElement.GetProperty("path").GetString()!;
+        Assert.IsTrue(doc.RootElement.TryGetProperty("path", out var pathElement), doc.RootElement.GetRawText());
+        var path = pathElement.GetString()!;
         Assert.IsFalse(string.IsNullOrEmpty(path), "Overwrite must succeed and return path.");
 
         var artifactFolder = Path.Combine(TasksDir, taskId + ".artifacts");
@@ -1584,6 +1585,36 @@ public class GlassworkToolsTests
         var doc = JsonDocument.Parse(json);
 
         Assert.AreEqual("path_traversal", doc.RootElement.GetProperty("error").GetString());
+    }
+
+    [TestMethod]
+    public void CompleteTask_UsesManagedLifecycleAndKeepsTheCurrentLocation()
+    {
+        _vault.Save(new GlassworkTask
+        {
+            Id = "mcp-wrap-complete",
+            Title = "MCP wrap-up",
+            Description = "Stable Description",
+            Notes = "Earlier progress",
+            Subtasks = [new SubTask { Text = "Still unfinished", Status = "in_progress" }],
+        });
+        var observed = _vault.Load("mcp-wrap-complete")!;
+
+        var result = JsonDocument.Parse(_tools.CompleteTask(
+            observed.Id,
+            "mcp-wrap-completion",
+            observed.ResourceRevision));
+
+        Assert.AreEqual("mcp-wrap-complete.md", result.RootElement.GetProperty("path").GetString());
+        Assert.AreEqual("applied",
+            result.RootElement.GetProperty("mutation").GetProperty("outcome").GetString());
+        var updated = _vault.Load(observed.Id)!;
+        Assert.AreEqual(GlassworkTask.Statuses.Done, updated.Status);
+        Assert.AreEqual("Stable Description", updated.Description);
+        Assert.AreEqual("Earlier progress", updated.Notes);
+        Assert.AreEqual("Still unfinished", updated.Subtasks.Single().Text);
+        Assert.IsTrue(File.Exists(Path.Combine(TasksDir, "mcp-wrap-complete.md")));
+        Assert.IsFalse(File.Exists(Path.Combine(TasksDir, "done", "mcp-wrap-complete.md")));
     }
 
     [TestMethod]

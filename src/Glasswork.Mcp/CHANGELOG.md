@@ -5,6 +5,30 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.12.0] — 2026-12-08
+
+### Breaking
+
+- None.
+
+### Features
+
+- Add shared managed Artifact retrieval/creation and explicit Task completion
+  for the CLI and MCP transports; completion reports the current Task location
+  and does not move the Task or finish Subtasks.
+- Package and expose the version-matched wrap-up guide through CLI and MCP.
+
+### Fixes
+
+- Require the applicable `if_absent` or current Artifact Resource Revision for
+  each create/overwrite request; reject unconditional replacement.
+
+### Maintenance
+
+- None.
+
+---
+
 ## [0.11.7] — 2026-10-23
 
 ### Breaking
