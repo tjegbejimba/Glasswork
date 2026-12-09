@@ -49,13 +49,20 @@ public sealed class GlassworkCliProcessTests
         CollectionAssert.AreEquivalent(
             new[]
             {
+                "backlog.list",
+                "my-day.list",
+                "overdue.list",
+                "task.query",
                 "task.list",
                 "task.read",
                 "task.create",
-                "task.update",
-                "task.notes.update",
                 "task.link.add",
                 "task.ado.reconcile",
+                "task.search",
+                "task.my-day.set",
+                "task.my-day.toggle",
+                "task.update",
+                "task.notes.update",
                 "vault.resolve",
             },
             supported);

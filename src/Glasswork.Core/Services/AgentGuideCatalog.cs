@@ -5,7 +5,7 @@ namespace Glasswork.Core.Services;
 public static class AgentGuideCatalog
 {
     private const string ResourcePrefix = "Glasswork.Core.AgentGuidance.";
-    private static readonly string[] GuideNames = ["bootstrap", "task-read-update", "sprint-import"];
+    private static readonly string[] GuideNames = ["bootstrap", "task-read-update", "sprint-import", "plan-my-day"];
 
     public static IReadOnlyList<string> Guides => GuideNames;
 

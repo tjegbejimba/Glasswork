@@ -53,6 +53,7 @@ public sealed class AgentGuidanceResourceProcessTests
                     "glasswork://guidance/bootstrap",
                     "glasswork://guidance/task-read-update",
                     "glasswork://guidance/sprint-import",
+                    "glasswork://guidance/plan-my-day",
                 },
                 resources);
 
@@ -73,9 +74,14 @@ public sealed class AgentGuidanceResourceProcessTests
             Assert.AreEqual("glasswork-mcp", manifestDocument.RootElement.GetProperty("provider").GetString());
             StringAssert.Contains(manifestDocument.RootElement.GetProperty("guides").ToString(), "task-read-update");
             StringAssert.Contains(manifestDocument.RootElement.GetProperty("guides").ToString(), "sprint-import");
+            StringAssert.Contains(manifestDocument.RootElement.GetProperty("guides").ToString(), "plan-my-day");
             Assert.IsTrue(
                 manifestDocument.RootElement.GetProperty("version").GetString()!.StartsWith(serverVersion!, StringComparison.Ordinal),
                 "The guidance manifest must identify the MCP server build that supplied it.");
+            var planningGuide = await ReadResourceAsync(process, 7, "glasswork://guidance/plan-my-day");
+            StringAssert.Contains(planningGuide, "Microsoft 365 access remains in the host's existing Work IQ/Microsoft 365 tools");
+            StringAssert.Contains(planningGuide, "glasswork task my-day-set");
+            StringAssert.Contains(planningGuide, "Guarded autopilot");
         }
         finally
         {

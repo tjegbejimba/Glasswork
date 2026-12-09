@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Glasswork.Core.Models;
+using Glasswork.Core.Queries;
 using Glasswork.Core.Services;
 
 return GlassworkCli.Run(args);
@@ -34,13 +35,20 @@ internal static class GlassworkCli
 
             var capabilities = new CapabilitiesResult(
                 [
+                    "backlog.list",
+                    "my-day.list",
+                    "overdue.list",
+                    "task.query",
                     "task.list",
                     "task.read",
                     "task.create",
-                    "task.update",
-                    "task.notes.update",
                     "task.link.add",
                     "task.ado.reconcile",
+                    "task.search",
+                    "task.my-day.set",
+                    "task.my-day.toggle",
+                    "task.update",
+                    "task.notes.update",
                     "vault.resolve",
                 ],
                 [
@@ -81,6 +89,15 @@ internal static class GlassworkCli
         if (args.Length >= 2 && args[0] == "vault" && args[1] == "resolve")
             return ResolveVault(args[2..]);
 
+        if (args.Length >= 2 && args[0] == "backlog" && args[1] == "list")
+            return ListPlanningTasks(args[2..], myDay: false);
+
+        if (args.Length >= 2 && args[0] == "my-day" && args[1] == "list")
+            return ListPlanningTasks(args[2..], myDay: true);
+
+        if (args.Length >= 2 && args[0] == "overdue" && args[1] == "list")
+            return ListOverdueTasks(args[2..]);
+
         if (args.Length >= 3 && args[0] == "task" && args[1] == "read")
             return ReadTask(args[2], args[3..]);
 
@@ -99,8 +116,20 @@ internal static class GlassworkCli
         if (args.Length >= 3 && args[0] == "task" && args[1] == "reconcile-ado")
             return ReconcileAdoTask(args[2], args[3..]);
 
+        if (args.Length >= 3 && args[0] == "task" && args[1] == "search")
+            return SearchTasks(args[2], args[3..]);
+
+        if (args.Length >= 2 && args[0] == "task" && args[1] == "query")
+            return QueryTasks(args[2..]);
+
         if (args.Length >= 3 && args[0] == "task" && args[1] == "notes-update")
             return UpdateTaskNotes(args[2], args[3..]);
+
+        if (args.Length >= 3 && args[0] == "task" && args[1] == "my-day-set")
+            return SetTaskMyDay(args[2], args[3..], toggle: false);
+
+        if (args.Length >= 3 && args[0] == "task" && args[1] == "my-day-toggle")
+            return SetTaskMyDay(args[2], args[3..], toggle: true);
 
         return Fail(
             "invalid_command",
@@ -113,7 +142,11 @@ internal static class GlassworkCli
     {
         if (!TryParseArguments(args, allowAppend: false, out var options, out var error))
             return Fail("invalid_command", error!, 2, args.Contains("--json"));
-        if (options.Positional.Length > 0 || HasNotesUpdateOptions(options))
+        if (options.Positional.Length > 0
+            || HasNotesUpdateOptions(options)
+            || HasMyDayOptions(options)
+            || options.Limit is not null
+            || options.MyDayOnly)
             return Fail("invalid_command", "Unexpected argument for Vault discovery.", 2, options.Json);
 
         var target = ResolveTarget(options.Vault);
@@ -136,7 +169,11 @@ internal static class GlassworkCli
     {
         if (!TryParseArguments(args, allowAppend: false, out var options, out var error))
             return Fail("invalid_command", error!, 2, args.Contains("--json"));
-        if (options.Positional.Length > 0 || HasNotesUpdateOptions(options))
+        if (options.Positional.Length > 0
+            || HasNotesUpdateOptions(options)
+            || HasMyDayOptions(options)
+            || options.Limit is not null
+            || options.MyDayOnly)
             return Fail("invalid_command", "Unexpected argument for Task read.", 2, options.Json);
         if (!IsValidTaskId(taskId))
             return Fail("invalid_input", "Task ID must contain only letters, digits, and hyphens.", 3, options.Json);
@@ -509,6 +546,8 @@ internal static class GlassworkCli
             return Fail("invalid_input", "Task ID must contain only letters, digits, and hyphens.", 3, options.Json);
         if (options.Positional.Length > 0)
             return Fail("invalid_command", "Unexpected positional argument.", 2, options.Json);
+        if (HasMyDayOptions(options) || options.Limit is not null || options.MyDayOnly)
+            return Fail("invalid_command", "Unexpected option for Notes update.", 2, options.Json);
         if (options.Value is null || string.IsNullOrWhiteSpace(options.IfRevision) || string.IsNullOrWhiteSpace(options.MutationId))
             return Fail("precondition_required", "--value, --if-revision, and --mutation-id are required.", 3, options.Json);
 
@@ -558,6 +597,396 @@ internal static class GlassworkCli
             var message = mutation.Error ?? $"Managed Notes update was rejected: {mutation.Outcome}.";
             if (options.Json)
                 WriteJson(new TaskNotesUpdateResult(false, target.VaultRoot!, mutationResult, new CliError(code, message)));
+            else
+                Console.Error.WriteLine($"{code}: {message}");
+            return exitCode;
+        }
+        catch (Exception exception)
+        {
+            return Fail("vault_error", exception.Message, 6, options.Json, target.VaultRoot);
+        }
+    }
+
+    private static int ListPlanningTasks(string[] args, bool myDay)
+    {
+        if (!TryParseArguments(args, allowAppend: false, out var options, out var error))
+            return Fail("invalid_command", error!, 2, args.Contains("--json"));
+        if (options.Positional.Length > 0
+            || options.Value is not null
+            || options.IfRevision is not null
+            || options.MutationId is not null
+            || options.Append
+            || HasMyDayOptions(options)
+            || options.MyDayOnly)
+            return Fail("invalid_command", "Unexpected argument for Task list.", 2, options.Json);
+
+        var target = ResolveTarget(options.Vault);
+        if (target.Error is not null)
+            return Fail(target.Error.Code, target.Error.Message, target.Error.ExitCode, options.Json);
+
+        try
+        {
+            var vault = new VaultService(target.TaskDirectory!);
+            var query = new FreshVaultTaskQuery(vault, target.VaultRoot!);
+            var queryTime = DateTimeOffset.Now;
+            var selection = myDay
+                ? (TaskQuerySelection)new MyDayTaskSelection(new HashSet<string>(StringComparer.Ordinal), false, false)
+                : new BacklogTaskSelection();
+            var result = query.Execute(new TaskQueryRequest(queryTime, selection));
+            if (!result.IsSuccess)
+                return Fail("query_failed", "The Task query could not be completed.", 6, options.Json, target.VaultRoot);
+
+            var limit = options.Limit ?? 50;
+            var tasks = result.Tasks
+                .Take(limit)
+                .Select(ToPlanningTaskResult)
+                .ToArray();
+            var list = new PlanningTaskListResult(
+                true,
+                target.VaultRoot!,
+                queryTime.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+                result.Tasks.Count,
+                limit,
+                result.Tasks.Count > limit,
+                tasks);
+            if (options.Json)
+                WriteJson(list);
+            else
+                Console.Out.WriteLine($"{list.Count} {(myDay ? "My Day" : "Backlog")} Tasks (showing {tasks.Length}; as of {list.AsOf}).");
+            return 0;
+        }
+        catch (Exception exception)
+        {
+            return Fail("vault_error", exception.Message, 6, options.Json, target.VaultRoot);
+        }
+    }
+
+    private static int ListOverdueTasks(string[] args)
+    {
+        if (!TryParseArguments(args, allowAppend: false, out var options, out var error))
+            return Fail("invalid_command", error!, 2, args.Contains("--json"));
+        if (options.Positional.Length > 0
+            || options.Value is not null
+            || options.IfRevision is not null
+            || options.MutationId is not null
+            || options.Append
+            || HasMyDayOptions(options))
+            return Fail("invalid_command", "Unexpected argument for overdue Task list.", 2, options.Json);
+
+        var target = ResolveTarget(options.Vault);
+        if (target.Error is not null)
+            return Fail(target.Error.Code, target.Error.Message, target.Error.ExitCode, options.Json);
+
+        try
+        {
+            var vault = new VaultService(target.TaskDirectory!);
+            var query = new FreshVaultTaskQuery(vault, target.VaultRoot!);
+            var now = DateTimeOffset.Now;
+            var today = DateOnly.FromDateTime(now.Date);
+            var result = query.Execute(new TaskQueryRequest(now, new BacklogTaskSelection()));
+            var overdue = result.Tasks
+                .Where(task => task.Due.HasValue
+                    && DateOnly.FromDateTime(task.Due.Value.Date) < today
+                    && (!options.MyDayOnly
+                        || task.MyDay.HasValue && DateOnly.FromDateTime(task.MyDay.Value.Date) == today))
+                .OrderBy(task => task.Due)
+                .ThenBy(task => task.Id, StringComparer.Ordinal)
+                .ToArray();
+            var limit = options.Limit ?? 50;
+            var tasks = overdue
+                .Take(limit)
+                .Select(task => new OverdueTaskResult(
+                    task.Id,
+                    task.ResourceRevision,
+                    task.Title,
+                    task.RawStatus == GlassworkTask.Statuses.InProgress ? "doing" : task.RawStatus,
+                    task.Type switch
+                    {
+                        TaskQueryType.Task => GlassworkTask.Types.Task,
+                        TaskQueryType.Pbi => GlassworkTask.Types.Pbi,
+                        TaskQueryType.Bug => GlassworkTask.Types.Bug,
+                        _ => throw new ArgumentOutOfRangeException(nameof(task.Type), task.Type, null),
+                    },
+                    task.Due!.Value.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+                    (today.DayNumber - DateOnly.FromDateTime(task.Due.Value.Date).DayNumber),
+                    task.Priority,
+                    task.Size,
+                    task.MyDay.HasValue && DateOnly.FromDateTime(task.MyDay.Value.Date) == today))
+                .ToArray();
+            var response = new OverdueTaskListResult(
+                true,
+                target.VaultRoot!,
+                today.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+                overdue.Length,
+                limit,
+                overdue.Length > limit,
+                tasks);
+            if (options.Json)
+                WriteJson(response);
+            else
+                Console.Out.WriteLine($"{tasks.Length} overdue Tasks (as of {response.AsOf}).");
+            return 0;
+        }
+        catch (Exception exception)
+        {
+            return Fail("vault_error", exception.Message, 6, options.Json, target.VaultRoot);
+        }
+    }
+
+    private static int SearchTasks(string search, string[] args)
+    {
+        if (!TryParseArguments(args, allowAppend: false, out var options, out var error))
+            return Fail("invalid_command", error!, 2, args.Contains("--json"));
+        if (options.Positional.Length > 0
+            || options.Value is not null
+            || options.IfRevision is not null
+            || options.MutationId is not null
+            || options.Append
+            || options.MyDayOnly
+            || HasMyDayOptions(options))
+            return Fail("invalid_command", "Unexpected argument for Task search.", 2, options.Json);
+        if (string.IsNullOrWhiteSpace(search) || search.Length > 500)
+            return Fail("invalid_input", "Search text is required and must be 500 characters or fewer.", 3, options.Json);
+
+        var target = ResolveTarget(options.Vault);
+        if (target.Error is not null)
+            return Fail(target.Error.Code, target.Error.Message, target.Error.ExitCode, options.Json);
+
+        try
+        {
+            var vault = new VaultService(target.TaskDirectory!);
+            var queryTime = DateTimeOffset.Now;
+            var query = new FreshVaultTaskQuery(vault, target.VaultRoot!);
+            var projection = new SelectedTaskFieldsProjection(new HashSet<TaskQueryField>
+            {
+                TaskQueryField.Title,
+                TaskQueryField.Status,
+                TaskQueryField.Type,
+                TaskQueryField.ParentId,
+                TaskQueryField.Priority,
+                TaskQueryField.Size,
+                TaskQueryField.Due,
+                TaskQueryField.MyDay,
+                TaskQueryField.DeferUntil,
+                TaskQueryField.Ready,
+                TaskQueryField.UrgencyScore,
+                TaskQueryField.BacklinkCount,
+                TaskQueryField.InMyDayToday,
+            });
+            var queryItems = query.Execute(new TaskQueryRequest(
+                queryTime,
+                new ListTaskSelection(Projection: projection))).Tasks
+                .ToDictionary(task => task.Id, StringComparer.Ordinal);
+            var hits = new TaskSearchService(vault).Search(search, limit: options.Limit ?? 20);
+            var results = hits.Select(hit =>
+            {
+                queryItems.TryGetValue(hit.Id, out var task);
+                return new TaskSearchResult(
+                    hit.Id,
+                    hit.Title,
+                    hit.Status,
+                    hit.ParentId,
+                    hit.MatchedIn.ToArray(),
+                    hit.Snippet,
+                    hit.Size,
+                    task?.ResourceRevision,
+                    task?.Type.ToString().ToLowerInvariant(),
+                    task?.Priority,
+                    task?.Due?.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+                    task?.MyDay?.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+                    task?.Ready,
+                    task?.UrgencyScore,
+                    task?.InMyDayToday);
+            }).ToArray();
+            var response = new TaskSearchResultSet(true, target.VaultRoot!, results.Length, options.Limit ?? 20, results);
+            if (options.Json)
+                WriteJson(response);
+            else
+                Console.Out.WriteLine($"{results.Length} matching Tasks.");
+            return 0;
+        }
+        catch (ArgumentException exception)
+        {
+            return Fail("invalid_input", exception.Message, 3, options.Json, target.VaultRoot);
+        }
+        catch (Exception exception)
+        {
+            return Fail("vault_error", exception.Message, 6, options.Json, target.VaultRoot);
+        }
+    }
+
+    private static int QueryTasks(string[] args)
+    {
+        if (!TryParsePlanningQueryArguments(args, out var options, out var error))
+            return Fail("invalid_command", error!, 2, args.Contains("--json"));
+        if (options.BlockedByEmpty && options.BlockedByStatuses.Length > 0)
+            return Fail("invalid_input", "--blocked-by-empty cannot be combined with --blocked-by-status.", 3, options.Json);
+
+        var statuses = new HashSet<TaskQueryStatus>();
+        foreach (var status in options.Statuses)
+        {
+            if (!TryMapQueryStatus(status, out var mapped))
+                return Fail("invalid_input", $"Invalid Task status '{status}'.", 3, options.Json);
+            statuses.Add(mapped);
+        }
+        var blockerStatuses = new HashSet<TaskQueryStatus>();
+        foreach (var status in options.BlockedByStatuses)
+        {
+            if (!TryMapQueryStatus(status, out var mapped))
+                return Fail("invalid_input", $"Invalid blocker status '{status}'.", 3, options.Json);
+            blockerStatuses.Add(mapped);
+        }
+
+        TaskQueryType? type = options.Type?.Trim().ToLowerInvariant() switch
+        {
+            null => null,
+            "task" => TaskQueryType.Task,
+            "pbi" => TaskQueryType.Pbi,
+            "bug" => TaskQueryType.Bug,
+            _ => (TaskQueryType?)null,
+        };
+        if (options.Type is not null && type is null)
+            return Fail("invalid_input", "--type must be task, pbi, or bug.", 3, options.Json);
+        if (options.OrderBy is not ("id" or "created_id"))
+            return Fail("invalid_input", "--order-by must be id or created_id.", 3, options.Json);
+
+        TaskRelationshipPredicate? relationship = options.BlockedByEmpty
+            ? new BlockedByEmptyRelation()
+            : blockerStatuses.Count > 0
+                ? new BlockedByStatusesRelation(blockerStatuses)
+                : null;
+        var target = ResolveTarget(options.Vault);
+        if (target.Error is not null)
+            return Fail(target.Error.Code, target.Error.Message, target.Error.ExitCode, options.Json);
+
+        try
+        {
+            var vault = new VaultService(target.TaskDirectory!);
+            var query = new FreshVaultTaskQuery(vault, target.VaultRoot!);
+            var queryTime = DateTimeOffset.Now;
+            var result = query.Execute(new TaskQueryRequest(
+                queryTime,
+                new RelationTaskSelection(
+                    options.ParentId,
+                    statuses,
+                    type,
+                    options.Tags,
+                    relationship,
+                    options.OrderBy == "created_id" ? TaskQueryOrder.CreatedThenId : TaskQueryOrder.Id,
+                    options.Limit,
+                    options.Cursor)));
+            if (!result.IsSuccess)
+                return Fail("query_failed", string.Join("; ", result.Diagnostics.Select(diagnostic => diagnostic.Message)), 3, options.Json, target.VaultRoot);
+
+            var response = new TaskQueryResultSet(
+                true,
+                target.VaultRoot!,
+                queryTime.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+                result.Tasks.Select(ToPlanningTaskResult).ToArray(),
+                result.ReadBasis.Select(ToPlanningTaskResult).ToArray(),
+                result.NextCursor);
+            if (options.Json)
+                WriteJson(response);
+            else
+                Console.Out.WriteLine($"{response.Tasks.Length} queried Tasks (as of {response.AsOf}).");
+            return 0;
+        }
+        catch (Exception exception)
+        {
+            return Fail("vault_error", exception.Message, 6, options.Json, target.VaultRoot);
+        }
+    }
+
+    private static int SetTaskMyDay(string taskId, string[] args, bool toggle)
+    {
+        if (!TryParseArguments(args, allowAppend: false, out var options, out var error))
+            return Fail("invalid_command", error!, 2, args.Contains("--json"));
+        if (!IsValidTaskId(taskId))
+            return Fail("invalid_input", "Task ID must contain only letters, digits, and hyphens.", 3, options.Json);
+        if (options.Positional.Length > 0
+            || options.Value is not null
+            || options.Append
+            || options.Limit is not null
+            || options.MyDayOnly)
+            return Fail("invalid_command", "Unexpected argument for My Day update.", 2, options.Json);
+
+        DateTime? myDay;
+        if (toggle)
+        {
+            if (options.InMyDay is null
+                || !bool.TryParse(options.InMyDay, out var inMyDay))
+                return Fail("invalid_input", "--in-my-day must be true or false.", 3, options.Json);
+            myDay = inMyDay ? DateTime.Today : null;
+            if (options.Date is not null)
+                return Fail("invalid_command", "--date is only valid for a My Day set.", 2, options.Json);
+        }
+        else
+        {
+            if (options.InMyDay is not null)
+                return Fail("invalid_command", "--in-my-day is only valid for a My Day toggle.", 2, options.Json);
+
+            if (options.Date is null)
+            {
+                myDay = DateTime.Today;
+            }
+            else if (DateTime.TryParseExact(
+                         options.Date,
+                         "yyyy-MM-dd",
+                         System.Globalization.CultureInfo.InvariantCulture,
+                         System.Globalization.DateTimeStyles.None,
+                         out var parsedDate))
+            {
+                myDay = parsedDate;
+            }
+            else
+            {
+                return Fail("invalid_input", "--date must be a date in yyyy-MM-dd format.", 3, options.Json);
+            }
+        }
+
+        var target = ResolveTarget(options.Vault);
+        if (target.Error is not null)
+            return Fail(target.Error.Code, target.Error.Message, target.Error.ExitCode, options.Json);
+
+        try
+        {
+            var vault = new VaultService(target.TaskDirectory!);
+            var operations = new ManagedTaskOperations(vault, new ResourceMutationService(target.TaskDirectory!, vault));
+            var task = operations.ReadTask(taskId);
+            if (task is null)
+                return Fail("not_found", $"Task '{taskId}' was not found.", 4, options.Json, target.VaultRoot);
+
+            var update = operations.SetMyDay(task, options.MutationId, options.IfRevision, myDay);
+            var mutation = update.Mutation;
+            if (mutation.Outcome is "applied" or "no_op")
+            {
+                if (options.Json)
+                    WriteJson(new TaskMyDayUpdateResult(
+                        true,
+                        target.VaultRoot!,
+                        myDay?.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+                        ToMutationResult(mutation, update.UpdatedFields),
+                        null));
+                else
+                    Console.Out.WriteLine($"My Day {(mutation.Outcome == "no_op" ? "unchanged" : "updated")} for Task '{taskId}'.");
+                return 0;
+            }
+
+            var code = MutationErrorCode(mutation.Outcome);
+            var exitCode = mutation.Outcome switch
+            {
+                "conflict" or "mutation_id_reused" => 5,
+                "not_found" => 4,
+                _ => 3,
+            };
+            var message = mutation.Error ?? $"Managed My Day update was rejected: {mutation.Outcome}.";
+            if (options.Json)
+                WriteJson(new TaskMyDayUpdateResult(
+                    false,
+                    target.VaultRoot!,
+                    myDay?.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+                    ToMutationResult(mutation, update.UpdatedFields),
+                    new CliError(code, message)));
             else
                 Console.Error.WriteLine($"{code}: {message}");
             return exitCode;
@@ -625,6 +1054,10 @@ internal static class GlassworkCli
         string? state = null;
         string? revision = null;
         string? mutationId = null;
+        string? date = null;
+        string? inMyDay = null;
+        int? limit = null;
+        var myDayOnly = false;
         var json = false;
         var append = false;
         var ifAbsent = false;
@@ -652,8 +1085,13 @@ internal static class GlassworkCli
             {
                 ifAbsent = true;
             }
+            else if (argument == "--my-day-only")
+            {
+                myDayOnly = true;
+            }
             else if (argument is "--vault" or "--value" or "--fields-json" or "--link-type" or "--link-value" or "--label"
-                     or "--ado-work-item-id" or "--state" or "--if-revision" or "--mutation-id")
+                     or "--ado-work-item-id" or "--state" or "--if-revision" or "--mutation-id"
+                     or "--date" or "--in-my-day" or "--limit")
             {
                 if (++index >= args.Length || args[index].StartsWith("--", StringComparison.Ordinal))
                 {
@@ -695,6 +1133,21 @@ internal static class GlassworkCli
                     case "--mutation-id":
                         mutationId = optionValue;
                         break;
+                    case "--date":
+                        date = optionValue;
+                        break;
+                    case "--in-my-day":
+                        inMyDay = optionValue;
+                        break;
+                    case "--limit":
+                        if (!int.TryParse(optionValue, out var parsedLimit) || parsedLimit is < 1 or > 100)
+                        {
+                            options = default!;
+                            error = "--limit must be an integer from 1 to 100.";
+                            return false;
+                        }
+                        limit = parsedLimit;
+                        break;
                 }
             }
             else if (argument.StartsWith("--", StringComparison.Ordinal))
@@ -709,10 +1162,158 @@ internal static class GlassworkCli
             }
         }
 
-        options = new ParsedOptions(vault, value, fieldsJson, linkType, linkValue, label, adoWorkItemId, state,
-            revision, mutationId, json, append, ifAbsent, positional.ToArray());
+        options = new ParsedOptions(
+            vault, value, fieldsJson, linkType, linkValue, label, adoWorkItemId, state,
+            revision, mutationId, date, inMyDay, limit, myDayOnly, json, append, ifAbsent,
+            positional.ToArray());
         error = null;
         return true;
+    }
+
+    private static bool TryParsePlanningQueryArguments(
+        string[] args,
+        out PlanningQueryOptions options,
+        out string? error)
+    {
+        string? vault = null;
+        string? type = null;
+        string? parentId = null;
+        string? orderBy = null;
+        string? cursor = null;
+        var statuses = new List<string>();
+        var blockedByStatuses = new List<string>();
+        var tags = new List<string>();
+        var limit = 20;
+        var blockedByEmpty = false;
+        var json = false;
+        var seenSingleOptions = new HashSet<string>(StringComparer.Ordinal);
+
+        for (var index = 0; index < args.Length; index++)
+        {
+            var argument = args[index];
+            if (argument == "--json")
+            {
+                if (!seenSingleOptions.Add(argument))
+                {
+                    options = default!;
+                    error = "Option '--json' may only be supplied once.";
+                    return false;
+                }
+                json = true;
+                continue;
+            }
+            if (argument == "--blocked-by-empty")
+            {
+                if (!seenSingleOptions.Add(argument))
+                {
+                    options = default!;
+                    error = "Option '--blocked-by-empty' may only be supplied once.";
+                    return false;
+                }
+                blockedByEmpty = true;
+                continue;
+            }
+
+            if (argument is not ("--vault" or "--type" or "--parent-id" or "--order-by"
+                or "--cursor" or "--status" or "--blocked-by-status" or "--tag" or "--limit"))
+            {
+                options = default!;
+                error = $"Unknown query option '{argument}'.";
+                return false;
+            }
+            if (++index >= args.Length || args[index].StartsWith("--", StringComparison.Ordinal))
+            {
+                options = default!;
+                error = $"Option '{argument}' requires a value.";
+                return false;
+            }
+
+            var value = args[index];
+            if (argument is "--status" or "--blocked-by-status" or "--tag")
+            {
+                if (argument == "--status")
+                    statuses.Add(value);
+                else if (argument == "--blocked-by-status")
+                    blockedByStatuses.Add(value);
+                else
+                    tags.Add(value);
+                continue;
+            }
+
+            if (!seenSingleOptions.Add(argument))
+            {
+                options = default!;
+                error = $"Option '{argument}' may only be supplied once.";
+                return false;
+            }
+            switch (argument)
+            {
+                case "--vault":
+                    vault = value;
+                    break;
+                case "--type":
+                    type = value;
+                    break;
+                case "--parent-id":
+                    parentId = value;
+                    break;
+                case "--order-by":
+                    orderBy = value;
+                    break;
+                case "--cursor":
+                    cursor = value;
+                    break;
+                case "--limit":
+                    if (!int.TryParse(value, out limit) || limit is < 1 or > 100)
+                    {
+                        options = default!;
+                        error = "--limit must be an integer from 1 to 100.";
+                        return false;
+                    }
+                    break;
+            }
+        }
+
+        options = new PlanningQueryOptions(
+            vault,
+            type,
+            parentId,
+            orderBy ?? "id",
+            cursor,
+            statuses.ToArray(),
+            blockedByStatuses.ToArray(),
+            tags.ToArray(),
+            limit,
+            blockedByEmpty,
+            json);
+        error = null;
+        return true;
+    }
+
+    private static bool TryMapQueryStatus(string raw, out TaskQueryStatus status)
+    {
+        switch (raw.Trim().ToLowerInvariant())
+        {
+            case "todo":
+                status = TaskQueryStatus.Todo;
+                return true;
+            case "doing":
+            case "in-progress":
+                status = TaskQueryStatus.InProgress;
+                return true;
+            case "blocked":
+                status = TaskQueryStatus.Blocked;
+                return true;
+            case "done":
+                status = TaskQueryStatus.Done;
+                return true;
+            case "cancelled":
+                status = TaskQueryStatus.Cancelled;
+                return true;
+            default:
+                status = default;
+                return false;
+        }
     }
 
     private static bool HasNotesUpdateOptions(ParsedOptions options) =>
@@ -727,6 +1328,10 @@ internal static class GlassworkCli
         || options.Label is not null
         || options.AdoWorkItemId is not null
         || options.State is not null;
+
+    private static bool HasMyDayOptions(ParsedOptions options) =>
+        options.Date is not null
+        || options.InMyDay is not null;
 
     private static bool IsValidTaskId(string taskId) =>
         !string.IsNullOrWhiteSpace(taskId)
@@ -808,6 +1413,50 @@ internal static class GlassworkCli
         return TaskTypeBackfillService.ResolveAdoId(new FrontmatterParser().Serialize(task));
     }
 
+    private static MutationResult ToMutationResult(ResourceMutationOutcome mutation, string[] updatedFields) =>
+        new(
+            mutation.MutationId,
+            mutation.Outcome,
+            mutation.Replayed,
+            mutation.ExpectedRevision,
+            mutation.CurrentRevision,
+            updatedFields);
+
+    private static PlanningTaskResult ToPlanningTaskResult(TaskQueryItem task) =>
+        new(
+            task.Id,
+            task.ResourceRevision,
+            task.Title,
+            task.RawStatus == GlassworkTask.Statuses.InProgress ? "doing" : task.RawStatus,
+            task.Type switch
+            {
+                TaskQueryType.Task => GlassworkTask.Types.Task,
+                TaskQueryType.Pbi => GlassworkTask.Types.Pbi,
+                TaskQueryType.Bug => GlassworkTask.Types.Bug,
+                _ => throw new ArgumentOutOfRangeException(nameof(task.Type), task.Type, null),
+            },
+            task.Priority,
+            task.Size,
+            task.ParentId,
+            task.Created.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+            task.Due?.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+            task.Start?.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+            task.MyDay?.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+            task.DeferUntil?.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+            task.Ready,
+            task.UrgencyScore,
+            task.InMyDayToday,
+            task.BlockedReason,
+            task.BlockedAt?.ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+            task.RawBlockedFromStatus is null
+                ? null
+                : task.RawBlockedFromStatus == GlassworkTask.Statuses.InProgress
+                    ? "doing"
+                    : task.RawBlockedFromStatus,
+            task.NeedsBlockerDetails,
+            task.BlockedBy.ToArray(),
+            task.Links.Select(link => new PlanningTaskLink(link.Type, link.Value, link.Label)).ToArray());
+
     private static int Fail(string code, string message, int exitCode, bool json, string? vault = null)
     {
         if (json)
@@ -836,15 +1485,22 @@ internal static class GlassworkCli
           glasswork --help
           glasswork --version
           glasswork capabilities [--json]
-          glasswork guide <manifest|bootstrap|task-read-update>
+          glasswork guide <manifest|bootstrap|task-read-update|sprint-import|plan-my-day>
           glasswork vault resolve [--vault <vault-root>] [--json]
           glasswork task list [--vault <vault-root>] [--json]
           glasswork task create <task-id> --fields-json <object> --if-absent --mutation-id <id> [--vault <vault-root>] [--json]
           glasswork task update <task-id> --fields-json <object> --if-revision <revision> --mutation-id <id> [--vault <vault-root>] [--json]
           glasswork task link-add <task-id> --link-type <type> --link-value <value> [--label <text>] --if-revision <revision> --mutation-id <id> [--vault <vault-root>] [--json]
           glasswork task reconcile-ado <task-id> --ado-work-item-id <id> --state <exact-ado-state> --if-revision <revision> --mutation-id <id> [--vault <vault-root>] [--json]
+          glasswork backlog list [--limit <1-100>] [--vault <vault-root>] [--json]
+          glasswork my-day list [--limit <1-100>] [--vault <vault-root>] [--json]
+          glasswork overdue list [--my-day-only] [--limit <1-100>] [--vault <vault-root>] [--json]
+          glasswork task query [--status <status>] [--type <type>] [--parent-id <id>] [--tag <tag>] [--blocked-by-empty|--blocked-by-status <status>] [--order-by <id|created_id>] [--limit <1-100>] [--cursor <cursor>] [--vault <vault-root>] [--json]
           glasswork task read <task-id> [--vault <vault-root>] [--json]
+          glasswork task search <query> [--limit <1-100>] [--vault <vault-root>] [--json]
           glasswork task notes-update <task-id> --value <text> --if-revision <revision> --mutation-id <id> [--append] [--vault <vault-root>] [--json]
+          glasswork task my-day-set <task-id> [--date <yyyy-MM-dd>] --if-revision <revision> --mutation-id <id> [--vault <vault-root>] [--json]
+          glasswork task my-day-toggle <task-id> --in-my-day <true|false> --if-revision <revision> --mutation-id <id> [--vault <vault-root>] [--json]
         """;
 
     private sealed record CapabilitiesResult(
@@ -872,6 +1528,92 @@ internal static class GlassworkCli
         string Vault,
         MutationResult Mutation,
         CliError? Error);
+    private sealed record TaskMyDayUpdateResult(
+        bool Ok,
+        string Vault,
+        string? MyDay,
+        MutationResult Mutation,
+        CliError? Error);
+    private sealed record PlanningTaskListResult(
+        bool Ok,
+        string Vault,
+        string AsOf,
+        int Count,
+        int Limit,
+        bool Truncated,
+        PlanningTaskResult[] Tasks);
+    private sealed record TaskQueryResultSet(
+        bool Ok,
+        string Vault,
+        string AsOf,
+        PlanningTaskResult[] Tasks,
+        PlanningTaskResult[] ReadBasis,
+        string? NextCursor);
+    private sealed record TaskSearchResultSet(
+        bool Ok,
+        string Vault,
+        int Count,
+        int Limit,
+        TaskSearchResult[] Tasks);
+    private sealed record TaskSearchResult(
+        string Id,
+        string Title,
+        string Status,
+        string? ParentId,
+        string[] MatchedIn,
+        string Snippet,
+        string? Size,
+        string? ResourceRevision,
+        string? Type,
+        string? Priority,
+        string? DueDate,
+        string? Scheduled,
+        bool? Ready,
+        double? UrgencyScore,
+        bool? InMyDayToday);
+    private sealed record OverdueTaskListResult(
+        bool Ok,
+        string Vault,
+        string AsOf,
+        int Count,
+        int Limit,
+        bool Truncated,
+        OverdueTaskResult[] Tasks);
+    private sealed record OverdueTaskResult(
+        string Id,
+        string? ResourceRevision,
+        string Title,
+        string Status,
+        string Type,
+        string DueDate,
+        int DaysOverdue,
+        string Priority,
+        string? Size,
+        bool InMyDay);
+    private sealed record PlanningTaskResult(
+        string Id,
+        string? ResourceRevision,
+        string Title,
+        string Status,
+        string Type,
+        string Priority,
+        string? Size,
+        string? ParentId,
+        string Created,
+        string? DueDate,
+        string? Start,
+        string? Scheduled,
+        string? DeferUntil,
+        bool Ready,
+        double UrgencyScore,
+        bool InMyDayToday,
+        string? BlockedReason,
+        string? BlockedAt,
+        string? BlockedFromStatus,
+        bool NeedsBlockerDetails,
+        string[] BlockedBy,
+        PlanningTaskLink[] Links);
+    private sealed record PlanningTaskLink(string Type, string Url, string? Title);
     private sealed record MutationResult(
         string MutationId,
         string Outcome,
@@ -933,10 +1675,26 @@ internal static class GlassworkCli
         string? State,
         string? IfRevision,
         string? MutationId,
+        string? Date,
+        string? InMyDay,
+        int? Limit,
+        bool MyDayOnly,
         bool Json,
         bool Append,
         bool IfAbsent,
         string[] Positional);
+    private sealed record PlanningQueryOptions(
+        string? Vault,
+        string? Type,
+        string? ParentId,
+        string OrderBy,
+        string? Cursor,
+        string[] Statuses,
+        string[] BlockedByStatuses,
+        string[] Tags,
+        int Limit,
+        bool BlockedByEmpty,
+        bool Json);
     private sealed record ResolvedTarget(string? VaultRoot, string? TaskDirectory, TargetError? Error)
     {
         public static ResolvedTarget Failed(string code, string message, int exitCode) =>

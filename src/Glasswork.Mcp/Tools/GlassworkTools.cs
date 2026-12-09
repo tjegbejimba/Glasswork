@@ -1297,15 +1297,15 @@ public sealed class GlassworkTools
                 return JsonSerializer.Serialize(new ErrorResult("invalid_my_day", "my_day must be a date in yyyy-MM-dd format."));
             }
 
-            var task = _vault.Load(safeId);
+            var task = _taskOperations.ReadTask(safeId);
             if (task is null)
                 return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
-            task.MyDay = myDay;
-            var mutation = _mutations.TransactSingleTask(
+            var update = _taskOperations.SetMyDay(
+                task,
                 mutation_id,
-                safeId,
                 if_revision,
-                JsonSerializer.SerializeToElement(BuildMutationFields(task)));
+                myDay);
+            var mutation = update.Mutation;
             if (mutation.Error is not null || mutation.Outcome is not ("applied" or "no_op"))
                 return SerializeMutationOutcome(mutation);
 
@@ -1313,7 +1313,7 @@ public sealed class GlassworkTools
                 TaskId: safeId,
                 MyDay: myDay.ToString("yyyy-MM-dd"),
                 Path: TodoRelativeTaskPath(safeId),
-                ResourceRevision: mutation.Task?.ResourceRevision));
+                ResourceRevision: mutation.CurrentRevision));
         }
         catch
         {
@@ -1348,27 +1348,28 @@ public sealed class GlassworkTools
                 return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
             }
 
-            var task = _vault.Load(safeId);
+            var task = _taskOperations.ReadTask(safeId);
             if (task is null)
                 return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
-            task.MyDay = in_my_day ? DateTime.Today : null;
-            var mutation = _mutations.TransactSingleTask(
+            var update = _taskOperations.SetMyDay(
+                task,
                 mutation_id,
-                safeId,
                 if_revision,
-                JsonSerializer.SerializeToElement(BuildMutationFields(task)));
+                in_my_day ? DateTime.Today : null);
+            var mutation = update.Mutation;
             if (mutation.Error is not null || mutation.Outcome is not ("applied" or "no_op"))
                 return SerializeMutationOutcome(mutation);
+            var currentTask = _taskOperations.ReadTask(safeId);
             var today = DateOnly.FromDateTime(DateTime.Today);
-            var actualInMyDay = task is not null 
-                && MyDayPromotionPolicy.IsTaskInMyDayToday(task, today, new HashSet<string>());
+            var actualInMyDay = currentTask is not null
+                && MyDayPromotionPolicy.IsTaskInMyDayToday(currentTask, today, new HashSet<string>());
             
             var result = new ToggleMyDayResult(
                 TaskId: safeId,
-                Title: task?.Title ?? "",
+                Title: currentTask?.Title ?? task.Title,
                 InMyDay: actualInMyDay,
                 UpdatedAt: DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
-                ResourceRevision: mutation.Task?.ResourceRevision);
+                ResourceRevision: mutation.CurrentRevision);
 
             scope?.SetResult("success");
             return JsonSerializer.Serialize(result);
