@@ -553,7 +553,8 @@ public sealed partial class ResourceMutationService
         string? taskId,
         string? ifRevision,
         JsonElement fields,
-        bool preserveExistingUnknownSizes = false)
+        bool preserveExistingUnknownSizes = false,
+        bool protectDone = false)
     {
         var notifications = new HashSet<string>(StringComparer.Ordinal);
         ResourceMutationOutcome? result = null;
@@ -570,7 +571,8 @@ public sealed partial class ResourceMutationService
                     "set_task_fields",
                     fields,
                     task => ApplyFields(task, fields, preserveExistingUnknownSizes),
-                    notifications);
+                    notifications,
+                    protectDone);
             }
         }
         catch
@@ -776,7 +778,8 @@ public sealed partial class ResourceMutationService
         string operation,
         JsonElement payload,
         Func<GlassworkTask, string?> apply,
-        ISet<string> notifications)
+        ISet<string> notifications,
+        bool protectDone = false)
     {
         var state = ReadState();
         Prune(state);
@@ -829,6 +832,12 @@ public sealed partial class ResourceMutationService
                     mutationId, "conflict", false, ifRevision, currentRevision,
                     Snapshot(currentTask, currentRevision),
                     "if_revision does not match the current Resource Revision."));
+        if (protectDone && currentTask.IsDone)
+            return Record(state, mutationId, requestHash,
+                new ResourceMutationOutcome(
+                    mutationId, "validation_error", false, ifRevision, currentRevision,
+                    Snapshot(currentTask, currentRevision),
+                    "Done Tasks are terminal and cannot be changed through this managed update."));
 
         var staged = _parser.Parse(Encoding.UTF8.GetString(bytes));
         string? error;
@@ -1562,6 +1571,28 @@ public sealed partial class ResourceMutationService
         }
 
         var existingBytes = _vault.TryReadBytesUnsafe(taskId);
+        if (existingBytes is null)
+        {
+            var doneDirectory = Path.Combine(_vault.VaultPath, "done");
+            if (Directory.Exists(doneDirectory))
+            {
+                if ((File.GetAttributes(doneDirectory) & FileAttributes.ReparsePoint) != 0)
+                {
+                    return Record(state, mutationId, requestHash,
+                        new ResourceMutationOutcome(
+                            mutationId, "validation_error", false, null, null, null,
+                            "Task discovery cannot use a reparse-point done directory."));
+                }
+
+                var archivedPath = Path.Combine(doneDirectory, $"{taskId}.md");
+                if (File.Exists(archivedPath))
+                {
+                    _vault.NotifyBeforeTaskFileRead(archivedPath);
+                    existingBytes = File.ReadAllBytes(archivedPath);
+                }
+            }
+        }
+
         if (existingBytes is not null)
         {
             var currentRevision = Revision(existingBytes);

@@ -306,9 +306,9 @@ public sealed class GlassworkTools
             }
 
             var writeSw = Stopwatch.StartNew();
-            var mutation = _mutations.CreateTask(
-                mutation_id,
+            var mutation = _taskOperations.CreateTask(
                 id,
+                mutation_id,
                 if_absent,
                 JsonSerializer.SerializeToElement(createFields));
             scope?.RecordPhase("write", writeSw.ElapsedMilliseconds);
@@ -1468,9 +1468,9 @@ public sealed class GlassworkTools
             return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
         }
 
-        var mutation = _mutations.ReconcileAdoTask(
-            mutation_id,
+        var mutation = _taskOperations.ReconcileAdoTask(
             safeId,
+            mutation_id,
             if_revision,
             ado_work_item_id,
             authoritative_state);
@@ -3392,26 +3392,24 @@ public sealed class GlassworkTools
                 return JsonSerializer.Serialize(new ErrorResult("not_found", $"Task '{task_id}' not found."));
             }
 
-            var newLink = new TaskLink
-            {
-                Type = normalizedType,
-                Value = url.Trim(),
-                Label = string.IsNullOrWhiteSpace(title) ? null : title.Trim()
-            };
-
-            task.Links.Add(newLink);
-            var mutation = _mutations.TransactSingleTask(
-                mutation_id,
+            var mutation = _taskOperations.AddLink(
                 safeId,
-                if_revision,
-                JsonSerializer.SerializeToElement(BuildMutationFields(task)));
+                normalizedType,
+                url.Trim(),
+                title,
+                mutation_id,
+                if_revision);
             if (mutation.Error is not null || mutation.Outcome is not ("applied" or "no_op"))
                 return SerializeMutationOutcome(mutation);
 
+            var updatedTask = _taskOperations.ReadTask(safeId) ?? task;
+            var newLink = updatedTask.Links.First(link =>
+                string.Equals(link.Type, normalizedType, StringComparison.Ordinal)
+                && string.Equals(link.Value, url.Trim(), StringComparison.Ordinal));
             var result = new AddLinkResult(
                 TaskId: safeId,
                 Link: new LinkResult(normalizedType, newLink.Value, newLink.Label),
-                TotalLinks: task.Links.Count,
+                TotalLinks: updatedTask.Links.Count,
                 ResourceRevision: mutation.Task?.ResourceRevision);
 
             scope?.SetResult("success");

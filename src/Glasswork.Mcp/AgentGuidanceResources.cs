@@ -21,4 +21,9 @@ public sealed class AgentGuidanceResources
     [Description("Version-matched instructions for the supported Task-read and guarded Notes-update operations.")]
     public static string TaskReadUpdate() =>
         AgentGuideCatalog.Read("task-read-update")!;
+
+    [McpServerResource(UriTemplate = "glasswork://guidance/sprint-import", Name = "Import and reconcile a sprint", MimeType = "text/markdown")]
+    [Description("Version-matched instructions for guarded Task operations used by the sprint-import workflow.")]
+    public static string SprintImport() =>
+        AgentGuideCatalog.Read("sprint-import")!;
 }
