@@ -68,6 +68,58 @@ public class ManagedTaskOperationsTests
     }
 
     [TestMethod]
+    public void ReadTask_ReadsTaskFromLocationReturnedByListTasks()
+    {
+        _vault.Save(new GlassworkTask
+        {
+            Id = "archived-task",
+            Title = "Archived task",
+            Status = GlassworkTask.Statuses.Done,
+        });
+        var doneDirectory = Path.Combine(_vaultPath, "done");
+        Directory.CreateDirectory(doneDirectory);
+        File.Move(
+            Path.Combine(_vaultPath, "archived-task.md"),
+            Path.Combine(doneDirectory, "archived-task.md"));
+
+        var listedTask = _operations.ListTasks().Single();
+        var task = _operations.ReadTask(listedTask.Task.Id);
+
+        Assert.AreEqual("done/archived-task.md", listedTask.Path);
+        Assert.IsNotNull(task);
+        Assert.AreEqual("Archived task", task.Title);
+        Assert.AreEqual(GlassworkTask.Statuses.Done, task.Status);
+        Assert.AreEqual(
+            ResourceMutationService.Revision(File.ReadAllBytes(Path.Combine(doneDirectory, "archived-task.md"))),
+            task.ResourceRevision);
+    }
+
+    [TestMethod]
+    public void LoadContext_ReturnsTaskFromLocationReturnedByListTasks()
+    {
+        _vault.Save(new GlassworkTask
+        {
+            Id = "archived-context",
+            Title = "Archived context",
+            Status = GlassworkTask.Statuses.Done,
+            Notes = "Completed notes",
+        });
+        var doneDirectory = Path.Combine(_vaultPath, "done");
+        Directory.CreateDirectory(doneDirectory);
+        File.Move(
+            Path.Combine(_vaultPath, "archived-context.md"),
+            Path.Combine(doneDirectory, "archived-context.md"));
+
+        var listedTask = _operations.ListTasks().Single();
+        var context = _operations.LoadContext(listedTask.Task.Id);
+
+        Assert.AreEqual("done/archived-context.md", listedTask.Path);
+        Assert.IsNotNull(context);
+        Assert.AreEqual("Archived context", context.Task.Title);
+        Assert.AreEqual("Completed notes", context.Task.Notes);
+    }
+
+    [TestMethod]
     public void UpdateTask_AppendsNotesAndPreservesDescriptionAndSubtasks()
     {
         _vault.Save(new GlassworkTask

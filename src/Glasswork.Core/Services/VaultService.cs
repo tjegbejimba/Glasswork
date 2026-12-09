@@ -266,6 +266,39 @@ public class VaultService
         return task;
     }
 
+    internal GlassworkTask? LoadArchivedTask(string taskId)
+    {
+        _ = GetFilePath(taskId);
+        RunManagedRecovery();
+        using var lease = VaultScopedCoordinator.EnterShared(_vaultPath);
+
+        var absoluteVault = Path.GetFullPath(_vaultPath);
+        var doneDirectory = Path.GetFullPath(Path.Combine(absoluteVault, "done"));
+        var archivedPath = Path.GetFullPath(Path.Combine(doneDirectory, $"{taskId.Trim()}.md"));
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        var vaultPrefix = absoluteVault.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                          + Path.DirectorySeparatorChar;
+        var donePrefix = doneDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                         + Path.DirectorySeparatorChar;
+
+        if (!doneDirectory.StartsWith(vaultPrefix, comparison)
+            || !archivedPath.StartsWith(donePrefix, comparison)
+            || !Directory.Exists(doneDirectory)
+            || (File.GetAttributes(doneDirectory) & FileAttributes.ReparsePoint) != 0
+            || !File.Exists(archivedPath)
+            || (File.GetAttributes(archivedPath) & FileAttributes.ReparsePoint) != 0)
+            return null;
+
+        NotifyBeforeTaskFileRead(archivedPath);
+        var bytes = File.ReadAllBytes(archivedPath);
+        var task = _parser.Parse(Encoding.UTF8.GetString(bytes));
+        task.ResourceRevision = ResourceMutationService.Revision(bytes);
+        _lastReadBytes[taskId.Trim()] = bytes.ToArray();
+        return task;
+    }
+
     /// <summary>
     /// Returns the exact bytes used by the most recent successful read of a task.
     /// </summary>

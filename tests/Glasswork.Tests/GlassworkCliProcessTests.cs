@@ -293,6 +293,45 @@ public sealed class GlassworkCliProcessTests
     }
 
     [TestMethod]
+    public async Task ListedArchivedTaskCanBeReadAndLoadedAsContext()
+    {
+        var vaultRoot = CreateVault("archived-read-context", "Unrelated task");
+        var taskDirectory = Path.Combine(vaultRoot, "wiki", "todo");
+        var vault = new VaultService(taskDirectory);
+        vault.Save(new GlassworkTask
+        {
+            Id = "archived-item",
+            Title = "Archived item",
+            Status = GlassworkTask.Statuses.Done,
+            Notes = "Completed notes",
+        });
+        var doneDirectory = Path.Combine(taskDirectory, "done");
+        Directory.CreateDirectory(doneDirectory);
+        File.Move(
+            Path.Combine(taskDirectory, "archived-item.md"),
+            Path.Combine(doneDirectory, "archived-item.md"));
+
+        var listed = await RunCliAsync("task", "list", "--vault", vaultRoot, "--json");
+        Assert.AreEqual(0, listed.ExitCode, listed.StandardError);
+        using var listDocument = JsonDocument.Parse(listed.StandardOutput);
+        var archivedEntry = listDocument.RootElement.GetProperty("tasks").EnumerateArray()
+            .Single(task => task.GetProperty("id").GetString() == "archived-item");
+        Assert.AreEqual("wiki/todo/done/archived-item.md", archivedEntry.GetProperty("path").GetString());
+
+        var read = await RunCliAsync("task", "read", "archived-item", "--vault", vaultRoot, "--json");
+        Assert.AreEqual(0, read.ExitCode, read.StandardError + read.StandardOutput);
+        using var readDocument = JsonDocument.Parse(read.StandardOutput);
+        Assert.AreEqual("Archived item", readDocument.RootElement.GetProperty("task").GetProperty("title").GetString());
+
+        var context = await RunCliAsync("task", "context", "archived-item", "--vault", vaultRoot, "--json");
+        Assert.AreEqual(0, context.ExitCode, context.StandardError + context.StandardOutput);
+        using var contextDocument = JsonDocument.Parse(context.StandardOutput);
+        Assert.AreEqual(
+            "Completed notes",
+            contextDocument.RootElement.GetProperty("task").GetProperty("notes").GetString());
+    }
+
+    [TestMethod]
     public async Task TaskDiscoverySearchesPriorProgress()
     {
         var vaultRoot = Path.Combine(_sandbox, "search-discovery");

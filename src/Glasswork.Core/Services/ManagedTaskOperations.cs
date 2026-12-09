@@ -105,7 +105,7 @@ public sealed class ManagedTaskOperations
     public GlassworkTask? ReadTask(string? taskId)
     {
         var safeId = TaskIdPolicy.Sanitize(taskId);
-        return safeId is null ? null : _vault.Load(safeId);
+        return safeId is null ? null : _vault.Load(safeId) ?? _vault.LoadArchivedTask(safeId);
     }
 
     public ManagedTaskContext? LoadContext(string? taskId, int depth = 1)
@@ -124,6 +124,7 @@ public sealed class ManagedTaskOperations
         var allTasks = _vault.LoadAll();
         recordPhase?.Invoke("load_task", taskTimer.ElapsedMilliseconds);
         var rootTask = allTasks.FirstOrDefault(task => string.Equals(task.Id, safeId, StringComparison.Ordinal));
+        rootTask ??= _vault.LoadArchivedTask(safeId);
         if (rootTask is null)
             return null;
 
