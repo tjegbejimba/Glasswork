@@ -161,8 +161,8 @@ public partial class FrontmatterParser
             // Default "task" is omitted to avoid churning legacy files; only pbi/bug are written.
             Type = task.Type == GlassworkTask.Types.Task ? null : task.Type,
             Size = task.Size,
-            Created = task.Created.ToString("yyyy-MM-dd"),
-            CompletedAt = task.CompletedAt?.ToString("yyyy-MM-dd"),
+            Created = task.Created.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            CompletedAt = task.CompletedAt?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
             CancelledAt = task.Status == GlassworkTask.Statuses.Cancelled
                 ? task.CancelledAt?.UtcDateTime.ToString("O", CultureInfo.InvariantCulture)
                 : null,
@@ -172,10 +172,10 @@ public partial class FrontmatterParser
             BlockedReason = task.Status == GlassworkTask.Statuses.Blocked ? task.BlockedReason : null,
             BlockedAt = task.Status == GlassworkTask.Statuses.Blocked ? task.BlockedAt?.UtcDateTime.ToString("O", CultureInfo.InvariantCulture) : null,
             BlockedFromStatus = task.Status == GlassworkTask.Statuses.Blocked ? task.BlockedFromStatus : null,
-            Due = task.Due?.ToString("yyyy-MM-dd"),
-            Start = task.Start?.ToString("yyyy-MM-dd"),
-            MyDay = task.MyDay?.ToString("yyyy-MM-dd"),
-            DeferUntil = task.DeferUntil?.ToString("yyyy-MM-dd"),
+            Due = task.Due?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            Start = task.Start?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            MyDay = task.MyDay?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            DeferUntil = task.DeferUntil?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
             Parent = task.Parent,
             BlockedBy = task.BlockedBy.Count > 0 ? CanonicalizeDependencyIds(task.BlockedBy) : null,
             ContextLinks = task.ContextLinks.Count > 0 ? task.ContextLinks : null,
@@ -423,7 +423,7 @@ public partial class FrontmatterParser
         if (string.IsNullOrWhiteSpace(value)) return null;
         if (DateTime.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
             return date;
-        if (DateTime.TryParse(value, out var fallback))
+        if (DateTime.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.None, out var fallback))
             return fallback;
         return null;
     }

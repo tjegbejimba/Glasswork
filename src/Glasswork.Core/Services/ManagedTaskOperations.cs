@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Glasswork.Core.Models;
@@ -96,6 +97,58 @@ public sealed class ManagedTaskOperations
             JsonSerializer.SerializeToElement(mutationFields));
 
         return new ManagedTaskUpdateResult(mutation, OrderUpdatedFields(changedFields));
+    }
+
+    public ManagedTaskUpdateResult SetMyDay(
+        GlassworkTask task,
+        string? mutationId,
+        string? ifRevision,
+        DateTime? myDay)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+
+        if (string.IsNullOrWhiteSpace(mutationId) || string.IsNullOrWhiteSpace(ifRevision))
+        {
+            return new ManagedTaskUpdateResult(
+                new ResourceMutationOutcome(
+                    mutationId ?? string.Empty,
+                    "precondition_required",
+                    false,
+                    ifRevision,
+                    null,
+                    null,
+                    "mutation_id and if_revision are required."),
+                []);
+        }
+
+        var safeId = TaskIdPolicy.Sanitize(task.Id);
+        if (safeId is null)
+        {
+            return new ManagedTaskUpdateResult(
+                new ResourceMutationOutcome(
+                    mutationId,
+                    "not_found",
+                    false,
+                    ifRevision,
+                    null,
+                    null,
+                    $"Task '{task.Id}' not found."),
+                []);
+        }
+
+        var mutation = _mutations.TransactSingleTask(
+            mutationId,
+            safeId,
+            ifRevision,
+            JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+            {
+                ["scheduled"] = myDay?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            }));
+
+        string[] updatedFields = task.MyDay?.Date == myDay?.Date
+            ? []
+            : ["scheduled"];
+        return new ManagedTaskUpdateResult(mutation, updatedFields);
     }
 
     private static string[] OrderUpdatedFields(IEnumerable<string> updatedFields) =>
