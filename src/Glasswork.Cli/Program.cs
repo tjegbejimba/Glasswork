@@ -263,7 +263,7 @@ internal static class GlassworkCli
             return Fail("invalid_command", error!, 2, args.Contains("--json"));
         if (!IsValidTaskId(taskId))
             return Fail("invalid_input", "Task ID must contain only letters, digits, and hyphens.", 3, options.Json);
-        if (options.Positional.Length > 0 || HasTaskUpdateOptions(options))
+        if (options.Positional.Length > 0 || HasUnsupportedTaskOptions(options, allowDepth: false))
             return Fail("invalid_command", "Artifact read accepts only --vault and --json.", 2, options.Json);
 
         var target = ResolveTarget(options.Vault);
@@ -561,7 +561,7 @@ internal static class GlassworkCli
     {
         if (!TryParseArguments(args, allowAppend: false, out var options, out var error))
             return Fail("invalid_command", error!, 2, args.Contains("--json"));
-        if (options.Positional.Length > 0 || HasTaskUpdateOptions(options))
+        if (options.Positional.Length > 0 || HasUnsupportedTaskOptions(options, allowDepth: true))
             return Fail("invalid_command", "Unexpected argument for Task context.", 2, options.Json);
         if (!IsValidTaskId(taskId))
             return Fail("invalid_input", "Task ID must contain only letters, digits, and hyphens.", 3, options.Json);
@@ -1755,7 +1755,7 @@ internal static class GlassworkCli
         || options.Limit is not null
         || options.MyDayOnly;
 
-    private static bool HasTaskUpdateOptions(ParsedOptions options) =>
+    private static bool HasUnsupportedTaskOptions(ParsedOptions options, bool allowDepth) =>
         options.Value is not null
         || options.FieldsJson is not null
         || options.IfRevision is not null
@@ -1763,7 +1763,7 @@ internal static class GlassworkCli
         || options.Append
         || options.IfAbsent
         || options.Blocker is not null
-        || options.Depth is not null
+        || (!allowDepth && options.Depth is not null)
         || options.LinkType is not null
         || options.LinkValue is not null
         || options.Label is not null

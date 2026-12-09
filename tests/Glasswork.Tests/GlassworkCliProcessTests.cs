@@ -212,7 +212,7 @@ public sealed class GlassworkCliProcessTests
         Directory.CreateDirectory(concepts);
         File.WriteAllText(Path.Combine(concepts, "design.md"), "See [[resume-task]].");
 
-        var result = await RunCliAsync("task", "context", "resume-task", "--vault", vaultRoot, "--json");
+        var result = await RunCliAsync("task", "context", "resume-task", "--depth", "1", "--vault", vaultRoot, "--json");
 
         Assert.AreEqual(0, result.ExitCode, result.StandardError);
         Assert.AreEqual(string.Empty, result.StandardError);
