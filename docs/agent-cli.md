@@ -32,15 +32,19 @@ For an existing tool-path installation, use `dotnet tool update` with the same
 `--tool-path`, local package source, package ID, and package version. Hosts may
 also use their normal .NET tool installation/update mechanism.
 
-Install repository-owned skills deliberately:
+Install the repository-owned skill deliberately:
 
 ```powershell
-pwsh -File scripts\Install-GlassworkSkill.ps1 -IncludeCompatibility
+pwsh -File scripts\Install-GlassworkSkill.ps1
 ```
 
-This installs `glasswork` and the existing start, resume, wrap-up, plan-my-day,
-and sprint-import compatibility skills. Existing files are never replaced
-unless `-Force` is supplied. To qualify without touching personal skill
+This installs the single `glasswork` skill, whose description carries the
+app's start, resume, and wrap-up prompts plus the My Day and sprint-import
+triggers. It removes retired redirect skills (`glasswork-start-work`,
+`glasswork-resume`, `glasswork-wrap-up`, `plan-my-day`,
+`glasswork-import-sprint`) beside the destination and warns about any
+same-named skill it does not recognize. An existing `glasswork` skill is never
+replaced unless `-Force` is supplied. To qualify without touching personal skill
 locations, pass a destination inside `.artifacts`, as the package qualification
 script does.
 

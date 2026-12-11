@@ -95,15 +95,15 @@ public sealed class GlassworkCliProcessTests
         Assert.IsFalse(sprintGuide.StandardOutput.Contains("edit the frontmatter", StringComparison.OrdinalIgnoreCase));
         Assert.AreEqual(string.Empty, sprintGuide.StandardError);
 
-        var compatibilitySkill = File.ReadAllText(Path.Combine(
+        var canonicalSkill = File.ReadAllText(Path.Combine(
             FindRepositoryRoot(),
             "skills",
-            "glasswork-import-sprint",
+            "glasswork",
             "SKILL.md"));
-        StringAssert.Contains(compatibilitySkill, "glasswork guide sprint-import");
-        StringAssert.Contains(compatibilitySkill, "glasswork://guidance/sprint-import");
-        Assert.IsFalse(compatibilitySkill.Contains("Promotions to done", StringComparison.Ordinal));
-        Assert.IsFalse(compatibilitySkill.Contains("in-place frontmatter edit", StringComparison.Ordinal));
+        StringAssert.Contains(canonicalSkill, "glasswork guide sprint-import");
+        StringAssert.Contains(canonicalSkill, "glasswork://guidance/sprint-import");
+        Assert.IsFalse(canonicalSkill.Contains("Promotions to done", StringComparison.Ordinal));
+        Assert.IsFalse(canonicalSkill.Contains("in-place frontmatter edit", StringComparison.Ordinal));
 
         var manifest = await RunCliAsync("guide", "manifest");
         Assert.AreEqual(0, manifest.ExitCode, manifest.StandardError);
@@ -116,31 +116,42 @@ public sealed class GlassworkCliProcessTests
     }
 
     [TestMethod]
-    public async Task CanonicalAndCompatibilitySkillsRouteEveryWorkflowToComponentGuidance()
+    public async Task CanonicalSkillCarriesEveryWorkflowTriggerAndRoutesToComponentGuidance()
     {
         var repoRoot = FindRepositoryRoot();
-        var canonicalSkill = File.ReadAllText(Path.Combine(repoRoot, ".github", "skills", "glasswork", "SKILL.md"));
+        var canonicalSkill = File.ReadAllText(Path.Combine(repoRoot, "skills", "glasswork", "SKILL.md"));
+        var description = canonicalSkill.Split('\n')
+            .Single(line => line.StartsWith("description:", StringComparison.Ordinal));
         var workflows = new[]
         {
-            ("glasswork-start-work", "task-start-resume", "Start work on Glasswork task: <task-id>"),
-            ("glasswork-resume", "task-start-resume", "Resume Glasswork task: <task-id>"),
-            ("glasswork-wrap-up", "wrap-up", "Wrap up Glasswork task: <task-id>"),
-            ("plan-my-day", "plan-my-day", "what should I work on today?"),
-            ("glasswork-import-sprint", "sprint-import", "Pull my sprint into Glasswork"),
+            ("task-start-resume", "Start work on Glasswork task: <task-id>"),
+            ("task-start-resume", "Resume Glasswork task: <task-id>"),
+            ("wrap-up", "Wrap up Glasswork task: <task-id>"),
+            ("plan-my-day", "what should I work on today?"),
+            ("sprint-import", "Pull my sprint into Glasswork"),
         };
 
-        foreach (var (skillName, guideName, trigger) in workflows)
+        foreach (var (guideName, trigger) in workflows)
         {
-            var skill = File.ReadAllText(Path.Combine(repoRoot, "skills", skillName, "SKILL.md"));
-            StringAssert.Contains(skill, $"name: {skillName}");
-            StringAssert.Contains(skill, trigger);
-            StringAssert.Contains(skill, "glasswork guide " + guideName);
-            StringAssert.Contains(skill, "glasswork://guidance/" + guideName);
+            StringAssert.Contains(description, trigger);
             StringAssert.Contains(canonicalSkill, "glasswork guide " + guideName);
             StringAssert.Contains(canonicalSkill, "glasswork://guidance/" + guideName);
-            Assert.DoesNotContain("C:\\Users\\", skill, StringComparison.OrdinalIgnoreCase);
         }
 
+        foreach (var retiredEntryPoint in new[]
+        {
+            "glasswork-start-work", "glasswork-resume", "glasswork-wrap-up", "plan-my-day", "glasswork-import-sprint",
+        })
+        {
+            Assert.IsFalse(
+                Directory.Exists(Path.Combine(repoRoot, "skills", retiredEntryPoint)),
+                $"'{retiredEntryPoint}' should be folded into the canonical glasswork skill.");
+        }
+
+        Assert.IsFalse(
+            Directory.Exists(Path.Combine(repoRoot, ".github", "skills", "glasswork")),
+            "The canonical skill is installed into user skill folders, not loaded as a project skill.");
+        Assert.DoesNotContain("C:\\Users\\", canonicalSkill, StringComparison.OrdinalIgnoreCase);
         StringAssert.Contains(canonicalSkill, "name: glasswork");
         StringAssert.Contains(canonicalSkill, "glasswork capabilities --json");
         StringAssert.Contains(canonicalSkill, "glasswork://guidance/manifest");
@@ -149,7 +160,7 @@ public sealed class GlassworkCliProcessTests
         using var manifestDocument = JsonDocument.Parse(manifest.StandardOutput);
         var packagedGuides = manifestDocument.RootElement.GetProperty("guides")
             .EnumerateArray().Select(guide => guide.GetString()).ToArray();
-        foreach (var (_, guideName, _) in workflows)
+        foreach (var guideName in workflows.Select(workflow => workflow.Item1).Distinct())
         {
             Assert.IsTrue(packagedGuides.Contains(guideName), $"Installed component does not advertise '{guideName}'.");
             var cliGuide = await RunCliAsync("guide", guideName);

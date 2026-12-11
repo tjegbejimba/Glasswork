@@ -58,8 +58,7 @@ try {
     }
 
     & pwsh -NoProfile -File (Join-Path $PSScriptRoot "Install-GlassworkSkill.ps1") `
-        -Destination $skillsPath `
-        -IncludeCompatibility
+        -Destination $skillsPath
     if ($LASTEXITCODE -ne 0) {
         throw "Installing repository-owned skills into the isolated location failed with exit code $LASTEXITCODE."
     }
@@ -188,24 +187,10 @@ foreach ($reference in $references) {
         throw "Installed CLI help exposes '$reference', but capabilities omit '$($commandOperations[$reference])'."
     }
 }
-$skillNames = @(
-    "glasswork",
-    "glasswork-start-work",
-    "glasswork-resume",
-    "glasswork-wrap-up",
-    "plan-my-day",
-    "glasswork-import-sprint"
-)
-foreach ($skillName in $skillNames) {
-    $installedSkill = if ($skillName -eq "glasswork") {
-        Join-Path $skillsPath "SKILL.md"
-    }
-    else {
-        Join-PathSegments (Split-Path $skillsPath -Parent) @($skillName, "SKILL.md")
-    }
-    if (-not (Test-Path $installedSkill -PathType Leaf)) {
-        throw "Isolated skill installation did not produce '$installedSkill'."
-    }
+$skillNames = @("glasswork")
+$installedSkill = Join-Path $skillsPath "SKILL.md"
+if (-not (Test-Path $installedSkill -PathType Leaf)) {
+    throw "Isolated skill installation did not produce '$installedSkill'."
 }
 
 $evidence = [ordered]@{

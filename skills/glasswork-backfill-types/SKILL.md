@@ -1,6 +1,6 @@
 ---
 name: glasswork-backfill-types
-description: 'One-time, vault-wide backfill that stamps the `type:` frontmatter field (ADR 0016) onto ADO-imported tasks that predate it — so existing PBIs stop leaking into My Day. Use when the user says "backfill task types", "stamp type on existing PBIs", "fix PBIs showing in My Day", "retro-stamp type: pbi", or "run the type backfill". This is a maintenance/repair action, not a sprint import — for pulling the current sprint use glasswork-import-sprint instead.'
+description: 'One-time, vault-wide backfill that stamps the `type:` frontmatter field (ADR 0016) onto ADO-imported tasks that predate it — so existing PBIs stop leaking into My Day. Use when the user says "backfill task types", "stamp type on existing PBIs", "fix PBIs showing in My Day", "retro-stamp type: pbi", or "run the type backfill". This is a maintenance/repair action, not a sprint import — for pulling the current sprint use the glasswork skill instead.'
 ---
 
 # Glasswork — Backfill Task Types
@@ -9,7 +9,7 @@ You are retro-stamping the `type:` frontmatter field (`pbi` / `bug`) onto ADO-im
 task files that were created **before** the field existed (PR #335 / ADR 0016). Without it
 those items default to `task` and a `pbi` leaks into My Day on its stale sprint-end `due`.
 This skill fixes the existing corpus once; new imports are already stamped by
-`glasswork-import-sprint`.
+the `glasswork` skill's sprint import.
 
 > Design context: identification is **ADO-authoritative**. A pure vault-local guess
 > (e.g. "is anyone's parent") only catches about half the in-vault containers, so this
@@ -170,7 +170,7 @@ If a request would require breaking a HARD NO, refuse and name the guardrail.
 ## Scope notes — what this skill does NOT do
 
 - **Does not** import or update tasks from ADO — it only adds a missing `type:` field. Use
-  `glasswork-import-sprint` for imports.
+  the `glasswork` skill for imports.
 - **Does not** stamp `Task` items (the default is omitted). Containers — Product Backlog
   Item, User Story, Epic, and Feature — all map to `pbi` (ADR 0016).
 - **Does not** touch files with no resolvable ADO id, or with ambiguous ADO ids — those are

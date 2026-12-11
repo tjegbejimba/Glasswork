@@ -38,6 +38,10 @@ Each component is versioned independently. Entries below note the component when
   Release packages bundle the exact-version MCP updater.
 
 #### Mcp
+- **One Glasswork skill** — the `glasswork` skill now carries the app's start,
+  resume, and wrap-up prompts plus the My Day and sprint-import triggers, so the
+  five redirect skills are retired. `Install-GlassworkSkill.ps1` drops
+  `-IncludeCompatibility` and removes leftover redirect copies it recognizes.
 - **GitHub Release distribution** — `Publish MCP` now attaches the immutable
   `.nupkg` and SHA-256 assets to an `mcp-vX.Y.Z` GitHub Release. The installer
   verifies those assets and the release tag commit before replacing the global
