@@ -1,6 +1,7 @@
 BeforeAll {
     $script:RepoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
     $script:InstallScript = Join-Path (Join-Path $script:RepoRoot "scripts") "Install-GlassworkSkill.ps1"
+    $script:CanonicalSource = Join-Path (Join-Path (Join-Path $script:RepoRoot "skills") "glasswork") "SKILL.md"
 
     function Invoke-GlassworkSkillInstaller {
         param([string[]]$Arguments)
@@ -10,6 +11,14 @@ BeforeAll {
             ExitCode = $LASTEXITCODE
             Output = $output | Out-String
         }
+    }
+
+    function New-SkillFile {
+        param([string]$Name, [string]$Content)
+
+        $directory = Join-Path $script:DestinationRoot $Name
+        New-Item -ItemType Directory -Force -Path $directory | Out-Null
+        Set-Content -Path (Join-Path $directory "SKILL.md") -Value $Content
     }
 }
 
@@ -25,44 +34,37 @@ Describe "Install-GlassworkSkill" {
         }
     }
 
-    It "deliberately installs and updates all compatibility entry points without overwriting by default" {
-        $installation = Invoke-GlassworkSkillInstaller -Arguments @(
-            "-Destination", $script:CanonicalDestination, "-IncludeCompatibility"
-        )
+    It "installs only the canonical skill and updates it deliberately" {
+        $installation = Invoke-GlassworkSkillInstaller -Arguments @("-Destination", $script:CanonicalDestination)
         $installation.ExitCode | Should -Be 0
+        (Get-Content (Join-Path $script:CanonicalDestination "SKILL.md") -Raw) | Should -Be (Get-Content $script:CanonicalSource -Raw)
+        @(Get-ChildItem $script:DestinationRoot -Directory).Name | Should -Be @("glasswork")
 
-        $skillNames = @(
-            "glasswork",
-            "glasswork-start-work",
-            "glasswork-resume",
-            "glasswork-wrap-up",
-            "plan-my-day",
-            "glasswork-import-sprint"
-        )
-        foreach ($skillName in $skillNames) {
-            $installed = Join-Path (Join-Path $script:DestinationRoot $skillName) "SKILL.md"
-            $installed | Should -Exist
-            $source = if ($skillName -eq "glasswork") {
-                Join-Path (Join-Path (Join-Path (Join-Path $script:RepoRoot ".github") "skills") "glasswork") "SKILL.md"
-            }
-            else {
-                Join-Path (Join-Path (Join-Path $script:RepoRoot "skills") $skillName) "SKILL.md"
-            }
-            (Get-Content $installed -Raw) | Should -Be (Get-Content $source -Raw)
-        }
-
-        $refusedUpdate = Invoke-GlassworkSkillInstaller -Arguments @(
-            "-Destination", $script:CanonicalDestination, "-IncludeCompatibility"
-        )
+        $refusedUpdate = Invoke-GlassworkSkillInstaller -Arguments @("-Destination", $script:CanonicalDestination)
         $refusedUpdate.ExitCode | Should -Not -Be 0
         $refusedUpdate.Output | Should -Match "Pass -Force to update it deliberately"
 
-        Set-Content -Path (Join-Path (Join-Path $script:DestinationRoot "plan-my-day") "SKILL.md") -Value "stale copy"
-        $update = Invoke-GlassworkSkillInstaller -Arguments @(
-            "-Destination", $script:CanonicalDestination, "-IncludeCompatibility", "-Force"
-        )
+        Set-Content -Path (Join-Path $script:CanonicalDestination "SKILL.md") -Value "stale copy"
+        $update = Invoke-GlassworkSkillInstaller -Arguments @("-Destination", $script:CanonicalDestination, "-Force")
         $update.ExitCode | Should -Be 0
-        (Get-Content (Join-Path (Join-Path $script:DestinationRoot "plan-my-day") "SKILL.md") -Raw) |
-            Should -Be (Get-Content (Join-Path (Join-Path (Join-Path $script:RepoRoot "skills") "plan-my-day") "SKILL.md") -Raw)
+        (Get-Content (Join-Path $script:CanonicalDestination "SKILL.md") -Raw) | Should -Be (Get-Content $script:CanonicalSource -Raw)
+    }
+
+    It "removes retired redirect entry points and preserves skills it does not own" {
+        foreach ($name in @("glasswork-start-work", "glasswork-resume", "glasswork-wrap-up", "plan-my-day")) {
+            New-SkillFile -Name $name -Content "This compatibility entry point preserves the trigger. Load the canonical ``glasswork`` skill."
+        }
+        New-SkillFile -Name "glasswork-import-sprint" -Content "Hand-written sprint import workflow with its own policy."
+        New-SkillFile -Name "glasswork-release" -Content "Release the Glasswork app."
+
+        $installation = Invoke-GlassworkSkillInstaller -Arguments @("-Destination", $script:CanonicalDestination)
+
+        $installation.ExitCode | Should -Be 0
+        foreach ($name in @("glasswork-start-work", "glasswork-resume", "glasswork-wrap-up", "plan-my-day")) {
+            Join-Path $script:DestinationRoot $name | Should -Not -Exist
+        }
+        Join-Path (Join-Path $script:DestinationRoot "glasswork-import-sprint") "SKILL.md" | Should -Exist
+        $installation.Output | Should -Match "glasswork-import-sprint.*not a Glasswork redirect"
+        Join-Path (Join-Path $script:DestinationRoot "glasswork-release") "SKILL.md" | Should -Exist
     }
 }

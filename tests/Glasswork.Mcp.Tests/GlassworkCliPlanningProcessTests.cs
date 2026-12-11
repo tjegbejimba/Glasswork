@@ -466,20 +466,14 @@ public sealed class GlassworkCliPlanningProcessTests
         StringAssert.Contains(wrapUpGuide, "glasswork task complete");
         StringAssert.Contains(wrapUpGuide, "does **not** move the Task into `done/`");
         StringAssert.Contains(wrapUpGuide, "Task/Artifact Markdown directly");
-        var wrapUpEntryPoint = File.ReadAllText(Path.Combine(
-            FindRepositoryRoot(),
-            "skills",
-            "glasswork-wrap-up",
-            "SKILL.md"));
-        StringAssert.Contains(wrapUpEntryPoint, "Wrap up Glasswork task: <task-id>");
-        StringAssert.Contains(wrapUpEntryPoint, "glasswork guide wrap-up");
-        StringAssert.Contains(wrapUpEntryPoint, "glasswork://guidance/wrap-up");
-
         var entryPoint = File.ReadAllText(Path.Combine(
             FindRepositoryRoot(),
             "skills",
-            "plan-my-day",
+            "glasswork",
             "SKILL.md"));
+        StringAssert.Contains(entryPoint, "Wrap up Glasswork task: <task-id>");
+        StringAssert.Contains(entryPoint, "glasswork guide wrap-up");
+        StringAssert.Contains(entryPoint, "glasswork://guidance/wrap-up");
         StringAssert.Contains(entryPoint, "glasswork guide plan-my-day");
         StringAssert.Contains(entryPoint, "glasswork://guidance/plan-my-day");
     }

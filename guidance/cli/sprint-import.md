@@ -305,8 +305,8 @@ and Task path for lifecycle actions. Do not write an aggregate wiki log.
 
 ## Compatibility and transport
 
-The repository's `glasswork-import-sprint` skill is a compatibility entrypoint
-to this guide. A CLI host reads `glasswork guide sprint-import`; an MCP-only
+The `glasswork` skill routes sprint-import requests to this guide. A CLI host
+reads `glasswork guide sprint-import`; an MCP-only
 host reads `glasswork://guidance/sprint-import` from its connected Glasswork
 server. Use the guide version supplied by the installed component.
 
