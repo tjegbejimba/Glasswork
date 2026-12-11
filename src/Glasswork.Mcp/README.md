@@ -2,11 +2,9 @@
 
 `glasswork-mcp` is a standalone [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that gives AI agents typed read/write access to a [Glasswork](https://github.com/tjegbejimba/Glasswork) task vault. It communicates over stdio and requires no running Glasswork app instance.
 
-> **v0.11.0**: adds capability-gated Authoritative ADO reconciliation while
-> preserving the fail-closed mutation contract. Clients must provide a
-> `mutation_id` and an applicable `if_absent` or Resource Revision precondition
-> on every Task and task-owned-file mutation. See [CHANGELOG](./CHANGELOG.md)
-> for migration notes.
+> Clients must provide a `mutation_id` and an applicable `if_absent` or
+> Resource Revision precondition on every Task and task-owned-file mutation.
+> See [CHANGELOG](./CHANGELOG.md) for per-release changes and migration notes.
 
 ---
 
@@ -20,14 +18,18 @@
 
 ### Exact published install (PowerShell)
 
+Install the latest published `mcp-v*` release:
+
 ```powershell
-.\scripts\install-mcp.ps1 -Version 0.11.0
+$version = (gh release list --repo tjegbejimba/Glasswork --limit 100 --json tagName `
+    --jq '[.[] | select(.tagName | startswith("mcp-v"))][0].tagName') -replace '^mcp-v'
+.\scripts\install-mcp.ps1 -Version $version
 ```
 
 The script downloads the exact package and checksum assets from the
-`mcp-v0.11.0` GitHub Release, verifies the tag source revision, stages and
+`mcp-v<version>` GitHub Release, verifies the tag source revision, stages and
 executes the replacement, then installs it under
-`%LocalAppData%\Glasswork\Mcp\versions\0.11.0+<commit>`. It atomically updates
+`%LocalAppData%\Glasswork\Mcp\versions\<version>+<commit>`. It atomically updates
 only the Glasswork command in `~\.copilot\mcp-config.json`, preserving every
 other server and setting. Running sessions keep their loaded build; new sessions
 start the verified version immediately. Re-running the command recognizes an
@@ -37,10 +39,11 @@ already-current build instead of trusting the package version alone.
 
 ```powershell
 $revision = (git rev-parse HEAD).Trim()
+$version = (dotnet msbuild src\Glasswork.Mcp -getProperty:Version).Trim()
 dotnet pack src\Glasswork.Mcp -c Release -o nupkg "-p:RepositoryCommit=$revision"
 .\scripts\install-mcp.ps1 `
-    -Version 0.11.0 `
-    -PackagePath .\nupkg\glasswork-mcp.0.11.0.nupkg
+    -Version $version `
+    -PackagePath .\nupkg\glasswork-mcp.$version.nupkg
 ```
 
 Development packages still require an exact semantic version and source
