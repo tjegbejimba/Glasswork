@@ -47,6 +47,25 @@ Each component is versioned independently. Entries below note the component when
   verifies those assets and the release tag commit before replacing the global
   tool.
 
+## App v1.5.6 — 2026-12-12
+
+### Breaking
+
+- None.
+
+### Features
+
+- None.
+
+### Fixes
+
+- None.
+
+### Maintenance
+
+- Consolidate Glasswork agent workflows into a self-documenting CLI ([#627](https://github.com/tjegbejimba/Glasswork/pull/627)) — @tjegbejimba
+- Consolidate Glasswork redirect skills into a single skill ([#631](https://github.com/tjegbejimba/Glasswork/pull/631)) — @tjegbejimba
+
 ## Mcp v0.11.7 — 2026-10-23
 
 ### Breaking
