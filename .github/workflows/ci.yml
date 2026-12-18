@@ -180,6 +180,32 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  release-version-guard:
+    name: Release version guard
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Reject release version changes outside Release PRs
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.head_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          . ./scripts/ReleaseVersionGuard.ps1
+          Invoke-ReleaseVersionGuard -BaseSha $env:BASE_SHA -HeadSha $env:HEAD_SHA -HeadRef $env:HEAD_REF -Title $env:PR_TITLE
+
   linux-tests:
     name: Linux tests
     runs-on: ubuntu-latest
