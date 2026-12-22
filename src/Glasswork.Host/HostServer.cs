@@ -39,6 +39,8 @@ public sealed class HostServer : IAsyncDisposable
     private long _revision;
     private DateTime _lastActivityUtc = DateTime.UtcNow;
     private int _inFlight;
+    private int _needsRehydrate;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskFileChange> _pendingChanges = new();
 
     public HostServer(HostServerOptions options)
     {
@@ -52,10 +54,18 @@ public sealed class HostServer : IAsyncDisposable
         _index.EnsureLoaded();
         _query = new WarmIndexTaskQuery(_index, new BacklinkIndex());
 
-        _recompute = new Debouncer(TimeSpan.FromMilliseconds(100), () => Publish(forceSync: true));
+        _recompute = new Debouncer(TimeSpan.FromMilliseconds(100), RecomputeAfterChange);
         _vaultWatcher = new FileWatcherService(paths.TaskDirectory);
-        _vaultWatcher.TaskFileChange += (_, _) => _recompute.Trigger();
-        _vaultWatcher.Overflowed += (_, _) => _recompute.Trigger();
+        _vaultWatcher.TaskFileChange += (_, change) =>
+        {
+            _pendingChanges[change.NewFileName] = change;
+            _recompute.Trigger();
+        };
+        _vaultWatcher.Overflowed += (_, _) =>
+        {
+            Volatile.Write(ref _needsRehydrate, 1);
+            _recompute.Trigger();
+        };
         _vaultWatcher.Start();
 
         var uiDir = Path.GetDirectoryName(Path.GetFullPath(options.UiStatePath))!;
@@ -85,7 +95,7 @@ public sealed class HostServer : IAsyncDisposable
             return false;
         }
 
-        Publish(forceSync: true);
+        Publish();
         var housekeeping = HousekeepingAsync(linked, ct);
         var pipe = first;
         try
@@ -132,7 +142,7 @@ public sealed class HostServer : IAsyncDisposable
                 if (day != lastDay)
                 {
                     lastDay = day;
-                    Publish(forceSync: true);
+                    Publish();
                 }
             }
 
@@ -143,6 +153,18 @@ public sealed class HostServer : IAsyncDisposable
                 return;
             }
         }
+    }
+
+    // Applied once writes have been quiet, so a file seen mid-write is read in its final state.
+    private void RecomputeAfterChange()
+    {
+        foreach (var key in _pendingChanges.Keys.ToArray())
+        {
+            if (!_pendingChanges.TryRemove(key, out var change)) continue;
+            try { _index.OnFileChangedOnDisk(change); }
+            catch { Volatile.Write(ref _needsRehydrate, 1); }
+        }
+        Publish();
     }
 
     private void Touch() => _lastActivityUtc = DateTime.UtcNow;
@@ -201,7 +223,7 @@ public sealed class HostServer : IAsyncDisposable
                     {
                         // Registering and reading the first snapshot atomically means no
                         // revision can slip between the initial read and the first push.
-                        snapshot = Publish(forceSync: true, broadcast: false);
+                        snapshot = Publish(broadcast: false);
                         if (!_clients.Contains(client)) _clients.Add(client);
                     }
                     await client.SendAsync(Ok(id, JsonSerializer.SerializeToNode(snapshot, HostProtocol.Json)));
@@ -209,7 +231,7 @@ public sealed class HostServer : IAsyncDisposable
                 }
                 case "getMyDay":
                     await client.SendAsync(Ok(id, JsonSerializer.SerializeToNode(
-                        Publish(forceSync: true), HostProtocol.Json)));
+                        Publish(), HostProtocol.Json)));
                     break;
                 default:
                     await client.SendAsync(Error(id, $"Unknown request '{type}'."));
@@ -229,13 +251,13 @@ public sealed class HostServer : IAsyncDisposable
     /// Recomputes My Day from disk. The revision only moves, and clients are only pushed to,
     /// when the content actually changed.
     /// </summary>
-    private MyDaySnapshot Publish(bool forceSync, bool broadcast = true)
+    private MyDaySnapshot Publish(bool broadcast = true)
     {
         MyDaySnapshot snapshot;
         bool changed;
         lock (_computeLock)
         {
-            if (forceSync || _current is null) _index.Rehydrate();
+            if (Interlocked.Exchange(ref _needsRehydrate, 0) == 1) _index.Rehydrate();
             var uiState = new JsonFileUiStateService(_options.UiStatePath);
             var composition = MyDayComposer.Compose(
                 _query,

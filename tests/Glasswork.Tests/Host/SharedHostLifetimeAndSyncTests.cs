@@ -257,4 +257,5 @@ public sealed class SharedHostLifetimeAndSyncTests
         Assert.IsTrue(await HostTestHarness.WaitUntilAsync(() => vm.ErrorMessage is not null));
         Assert.AreEqual(0, vm.TodayTasks.Count);
         await session.DisposeAsync();
-    }}
+    }
+}
