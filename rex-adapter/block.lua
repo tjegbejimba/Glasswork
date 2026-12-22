@@ -39,14 +39,29 @@ local function read_detail(task_id)
   return nil, "unreadable host reply"
 end
 
-local function subtask_lines(lines, title, subtasks, mark)
-  if subtasks and #subtasks > 0 then
-    lines[#lines + 1] = ""
-    lines[#lines + 1] = title
-    for _, sub in ipairs(subtasks) do lines[#lines + 1] = "  " .. mark .. " " .. sub.text end
+local function is_done(sub)
+  return sub.isCompleted or sub.status == "done"
+end
+
+local function subtask_lines(lines, targets, title, subtasks, mark)
+  if #subtasks == 0 then return end
+  lines[#lines + 1] = ""
+  lines[#lines + 1] = title
+  for _, sub in ipairs(subtasks) do
+    lines[#lines + 1] = "  " .. mark .. " " .. sub.text
+    targets[#lines] = sub
   end
 end
 
+local function partition(subtasks)
+  local active, done, dropped = {}, {}, {}
+  for _, sub in ipairs(subtasks or {}) do
+    if sub.status == "dropped" then dropped[#dropped + 1] = sub
+    elseif is_done(sub) then done[#done + 1] = sub
+    else active[#active + 1] = sub end
+  end
+  return active, done, dropped
+end
 local function detail_lines(state)
   local lines = {}
   local detail = state.detail
@@ -86,6 +101,76 @@ local function detail_lines(state)
   return lines
 end
 
+local function new_command_id()
+  local ok, id = pcall(function() return string.format("rex-%d-%d", os.time(), math.random(1, 2147483646)) end)
+  return ok and id or tostring(os.clock())
+end
+
+local FEEDBACK = {
+  Committed = "Completed.",
+  AlreadyDone = "Already completed - nothing written.",
+  Conflict = "Task changed - re-read; press x again on the Subtask you mean.",
+  Ambiguous = "Several Subtasks share this title - complete it in Glasswork.",
+  NotFound = "Subtask moved or removed - re-read; nothing written.",
+  Rejected = "Glasswork refused the change - nothing written.",
+}
+
+-- Completes the Subtask on the cursor line, never "the Nth row": the host gets the Subtask's
+-- index and exact title plus the revision this view was read at, and rereads before deciding.
+-- A command id is kept while the outcome is unknown so pressing again reconciles, not repeats.
+local function complete_key(self)
+  local state = self.state
+  if state.view ~= "detail" then return end
+  if state.status ~= "Live" then
+    state.feedback = "Not connected - read-only; nothing written."
+    return self:redraw()
+  end
+  local detail = state.detail
+  if not detail or detail.availability ~= "Readable" or detail.isWritable == false then
+    state.feedback = "This Task is read-only."
+    return self:redraw()
+  end
+  local _, targets = detail_lines(state)
+  local sub = targets[state.detail_cursor]
+  if not sub then
+    state.feedback = "Move the cursor to a Subtask first."
+    return self:redraw()
+  end
+  if sub.status == "dropped" or is_done(sub) then
+    state.feedback = is_done(sub) and "Already completed." or "Dropped Subtasks cannot be completed."
+    return self:redraw()
+  end
+  local revision = detail.resourceRevision
+  local pending = state.pending
+  if not (pending and pending.task == state.detail_id and pending.revision == revision
+      and pending.index == sub.index and pending.text == sub.text) then
+    pending = { task = state.detail_id, revision = revision, index = sub.index, text = sub.text, id = new_command_id() }
+    state.pending = pending
+  end
+  local result = rex.exec({
+    config.host_exe, "complete",
+    "--vault", config.vault,
+    "--ui-state-path", config.ui_state_path,
+    "--task-id", state.detail_id,
+    "--observed-revision", revision,
+    "--command-id", pending.id,
+    "--index", tostring(sub.index),
+    "--text", sub.text,
+    "--text-count", tostring(sub.textCount or 0),
+  }, { timeout = 20 })
+  local event = result and result.ok and decode(result.stdout) or nil
+  if event and event.type == "completion" and event.outcome then
+    state.pending = nil
+    local status = event.outcome.status
+    state.feedback = FEEDBACK[status] or event.outcome.message or ("Not applied: " .. tostring(status))
+    local fresh = read_detail(state.detail_id)
+    if fresh then state.detail, state.detail_error = fresh, nil end
+  else
+    local why = (event and event.message) or (result and result.stderr ~= "" and result.stderr) or "host unavailable"
+    state.feedback = "Result unknown (" .. why .. ") - press x again to reconcile; it will not repeat."
+  end
+  self:redraw()
+end
 local function open_detail(self)
   local state = self.state
   local id = state.selected_id
@@ -113,8 +198,9 @@ end
 local function move(self, delta)
   local state = self.state
   if state.view == "detail" then
-    local count = #detail_lines(state)
+    local count = #(detail_lines(state))
     state.detail_cursor = math.min(math.max(1, state.detail_cursor + delta), math.max(1, count))
+    state.feedback = nil
   else
     local i = math.min(math.max(1, list_index(state) + delta), math.max(1, #state.rows))
     state.selected = i

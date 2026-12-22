@@ -44,6 +44,13 @@ native operations, the [CLI](0028-cli-workflow-guidance.md) and
   agent write. Reuse approval only after a fresh read proves the same
   unambiguous target and operation.
 
+The host enforces only preconditions (Resource Revision, exact Subtask
+identity, mutation ID); it does not model approval. In practice a Copilot
+approval for "complete this Subtask" carries over to a retry only when a
+fresh read of the Task shows the same revision-or-identical Subtask, still
+unique by title, and still open. A stale, moved, duplicated or missing target
+needs a new approval.
+
 ## Consequences
 
 No direct fallback or offline write queue. On disconnect, Rex shows stale

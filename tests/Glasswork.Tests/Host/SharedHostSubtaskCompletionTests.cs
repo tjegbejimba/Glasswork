@@ -230,4 +230,48 @@ public sealed class SharedHostSubtaskCompletionTests
             new CompleteSubtaskCommand("c1", "task-a", "rev", target), CancellationToken.None));
         StringAssert.Contains(TaskFile(h, "task-a"), "[ ] First step");
     }
+
+    [TestMethod]
+    public async Task HostCompleteCommand_CompletesForRexAndAReplayOfTheSameCommandIdDoesNotRepeatTheWrite()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("task-a", "Task A", myDay: h.D(0), body: Body);
+        await using var host = StartHost(h);
+        await using var rex = await OpenLiveAsync(h, "rex");
+        var detail = await rex.OpenTaskDetailAsync("task-a", CancellationToken.None);
+        var target = detail.Subtasks!.Single(s => s.Text == "Second step");
+
+        string Run()
+        {
+            var start = new System.Diagnostics.ProcessStartInfo(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "dotnet", "dotnet.exe"))
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                WorkingDirectory = h.Root,
+            };
+            foreach (var a in new[]
+            {
+                HostTestHarness.HostDllPath(), "complete", "--vault", h.VaultRoot, "--ui-state-path", h.UiStatePath,
+                "--idle-timeout-ms", "1500", "--task-id", "task-a", "--observed-revision", detail.ResourceRevision!,
+                "--command-id", "rex-key-1", "--index", target.Index.ToString(), "--text", target.Text,
+                "--text-count", target.TextCount.ToString(),
+            }) start.ArgumentList.Add(a);
+            using var p = System.Diagnostics.Process.Start(start)!;
+            var output = p.StandardOutput.ReadToEnd();
+            Assert.IsTrue(p.WaitForExit(30_000));
+            return output;
+        }
+
+        var first = System.Text.Json.JsonDocument.Parse(Run()).RootElement;
+        Assert.AreEqual("completion", first.GetProperty("type").GetString());
+        Assert.AreEqual("Committed", first.GetProperty("outcome").GetProperty("status").GetString());
+        var written = TaskFile(h, "task-a");
+
+        var again = System.Text.Json.JsonDocument.Parse(Run()).RootElement.GetProperty("outcome");
+        Assert.AreEqual("Committed", again.GetProperty("status").GetString());
+        Assert.IsTrue(again.GetProperty("replayed").GetBoolean());
+        Assert.AreEqual(written, TaskFile(h, "task-a"));
+    }
 }

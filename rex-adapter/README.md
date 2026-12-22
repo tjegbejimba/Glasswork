@@ -41,3 +41,16 @@ available as `openDetail`/`closeDetail` stdin lines on the bridge, which stream 
 The block re-reads the open Task on every host change. A Task that leaves My Day stays open and is
 marked "Not in My Day"; a missing or unreadable Task, or a stale connection, is shown as read-only.
 Backlinks and artifacts are not part of the host detail.
+
+Completing a Subtask: in the detail view put the cursor on a Subtask and press `x` (or `space`).
+The block runs `Glasswork.Host.exe complete --task-id --observed-revision --command-id --index
+--text --text-count` (also a `completeSubtask` stdin line on the bridge, answered by a
+`completion` or `completionError` line). The command is "complete", never "toggle", and carries the
+Subtask's index and exact title with the Task revision the detail was read at. The host applies it
+only if that revision is current and the Subtask still sits there with that title; otherwise it
+rereads and reports: already done (no write), changed (press again on what you mean), several
+Subtasks with the same title (complete it in Glasswork), moved/removed, or refused. It never
+retargets another Subtask. The feedback line shows the result. If the result is unknown (host lost
+mid-write), pressing `x` again reuses the same command id, so the host replays the recorded
+outcome instead of writing twice. Not connected or read-only Tasks never write. The key still
+needs a walkthrough on a real Rex install (Mac) before it is considered verified.
