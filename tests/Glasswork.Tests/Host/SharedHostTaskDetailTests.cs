@@ -74,6 +74,39 @@ public sealed class SharedHostTaskDetailTests
     }
 
     [TestMethod]
+    public async Task HostDetailCommand_PrintsOneDetailLineForRexAndReportsMissingTasks()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("due-only", "Due today", due: h.D(0), body: Body);
+
+        string Run(string taskId)
+        {
+            var start = new System.Diagnostics.ProcessStartInfo(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "dotnet", "dotnet.exe"))
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                WorkingDirectory = h.Root,
+            };
+            foreach (var a in new[] { HostTestHarness.HostDllPath(), "detail", "--task-id", taskId, "--vault", h.VaultRoot, "--ui-state-path", h.UiStatePath, "--idle-timeout-ms", "1500" })
+                start.ArgumentList.Add(a);
+            using var p = System.Diagnostics.Process.Start(start)!;
+            var output = p.StandardOutput.ReadToEnd();
+            Assert.IsTrue(p.WaitForExit(30_000));
+            return output.Trim();
+        }
+
+        var found = System.Text.Json.JsonDocument.Parse(Run("due-only")).RootElement;
+        Assert.AreEqual("detail", found.GetProperty("type").GetString());
+        Assert.AreEqual("Readable", found.GetProperty("detail").GetProperty("availability").GetString());
+        Assert.AreEqual("Open step", found.GetProperty("detail").GetProperty("projection").GetProperty("activeSubtasks")[0].GetProperty("text").GetString());
+
+        var missing = System.Text.Json.JsonDocument.Parse(Run("nope")).RootElement;
+        Assert.AreEqual("Missing", missing.GetProperty("detail").GetProperty("availability").GetString());
+    }
+
+    [TestMethod]
     public async Task OpenTaskDetail_ReturnsTheSharedProjectionWithIdentityHierarchyAndSubtaskState()
     {
         await using var h = new HostTestHarness();

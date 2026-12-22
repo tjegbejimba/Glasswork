@@ -14,9 +14,9 @@ if (args.Contains("--version"))
 }
 
 var mode = args.FirstOrDefault();
-if (mode is not ("serve" or "bridge"))
+if (mode is not ("serve" or "bridge" or "detail"))
 {
-    Console.Error.WriteLine("usage: glasswork-host <serve|bridge> --vault <root> --ui-state-path <file> [--idle-timeout-ms <ms>]");
+    Console.Error.WriteLine("usage: glasswork-host <serve|bridge|detail> --vault <root> --ui-state-path <file> [--idle-timeout-ms <ms>] [--task-id <id>]");
     return 2;
 }
 
@@ -39,11 +39,46 @@ var idle = int.TryParse(Arg("--idle-timeout-ms"), out var idleMs) ? idleMs : 10_
 if (mode == "bridge")
     return await RunBridgeAsync(vault, uiState, idle);
 
+if (mode == "detail")
+    return await RunDetailAsync(vault, uiState, idle, Arg("--task-id"));
+
 var rollover = int.TryParse(Arg("--rollover-poll-ms"), out var rolloverMs) ? rolloverMs : 30_000;
 await using var server = new HostServer(new HostServerOptions(
     vault, uiState, TimeSpan.FromMilliseconds(idle), TimeSpan.FromMilliseconds(rollover), TimeProvider.System));
 await server.RunAsync(CancellationToken.None);
 return 0;
+
+// One-shot read for Rex, whose block can run a command but cannot write to the bridge's stdin:
+// prints a single "detail" (or "detailError") line and exits.
+static async Task<int> RunDetailAsync(string vault, string uiState, int idleTimeoutMs, string? taskId)
+{
+    if (string.IsNullOrWhiteSpace(taskId))
+    {
+        Console.Error.WriteLine("detail requires --task-id.");
+        return 2;
+    }
+
+    var self = Environment.ProcessPath ?? throw new InvalidOperationException("Process path unavailable.");
+    var leading = Path.GetFileNameWithoutExtension(self).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+        ? new[] { Assembly.GetEntryAssembly()!.Location }
+        : [];
+    var launcher = new ProcessHostLauncher(self, leading, ["--idle-timeout-ms", idleTimeoutMs.ToString()]);
+    var version = Assembly.GetEntryAssembly()?.GetName().Version?.ToString() ?? "0.0.0";
+
+    await using var session = new PipeHostClient(new HostEndpoint(vault, uiState), launcher)
+        .Open(new HostClientInfo("rex", version));
+    try
+    {
+        var detail = await session.GetTaskDetailAsync(taskId, CancellationToken.None);
+        Console.Out.WriteLine(JsonSerializer.Serialize(new { type = "detail", detail }, HostProtocol.Json));
+    }
+    catch (HostUnavailableException ex)
+    {
+        Console.Out.WriteLine(JsonSerializer.Serialize(new { type = "detailError", taskId, message = ex.Message }, HostProtocol.Json));
+    }
+
+    return 0;
+}
 
 // Rex's Lua runtime has no named-pipe client, so the Rex adapter reads the host through this
 // stdio proxy: one JSON line per snapshot or connection-state change; closing stdin ends it.

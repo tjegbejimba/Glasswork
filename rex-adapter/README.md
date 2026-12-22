@@ -32,3 +32,12 @@ The bridge also accepts a `remove` JSON line on stdin (`commandId`, `observedDay
 `taskId`/`observedRevision`) and answers with an `outcome` line. While disconnected it answers
 `Failed`; nothing is queued. The block itself has no dismissal key yet: it stays stale/read-only
 until the Rex-side gesture is verified on a real Rex install.
+
+Task Detail: `enter` (or `right`) opens the selected Task's detail and `escape` (`backspace`,
+`left`) returns to the list with the same Task selected. Selection and the open Task are tracked by
+Task id, never by row position, and scroll stays Rex-local across refreshes. The detail is the
+shared Task Detail Projection read through `Glasswork.Host.exe detail --task-id <id>` (also
+available as `openDetail`/`closeDetail` stdin lines on the bridge, which stream `detail` lines).
+The block re-reads the open Task on every host change. A Task that leaves My Day stays open and is
+marked "Not in My Day"; a missing or unreadable Task, or a stale connection, is shown as read-only.
+Backlinks and artifacts are not part of the host detail.
