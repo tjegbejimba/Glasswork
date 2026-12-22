@@ -45,6 +45,9 @@ public sealed class HostServer : IAsyncDisposable
     private DateTime _lastActivityUtc = DateTime.UtcNow;
     private int _inFlight;
     private int _needsRehydrate;
+    private readonly object _writeGate = new();
+    private int _writesInFlight;
+    private bool _draining;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskFileChange> _pendingChanges = new();
 
     public HostServer(HostServerOptions options)
@@ -218,18 +221,40 @@ public sealed class HostServer : IAsyncDisposable
         var id = request["id"]?.GetValue<long>() ?? 0;
         var type = request["type"]?.GetValue<string>();
 
+        // An incompatible client may say hello and ask the host to drain, nothing else: it can
+        // neither read nor write until it is updated or restarted.
+        if (client.Incompatible && type is not ("hello" or "drain"))
+        {
+            await client.SendAsync(Error(id, "This client's protocol is incompatible with the Glasswork host; update or restart the client."));
+            return;
+        }
+
+        var isWrite = type is "removeFromMyDay" or "completeSubtask";
+        if (isWrite && !TryBeginWrite())
+        {
+            await client.SendAsync(Error(id, "The Glasswork host is draining for an update, so this change was not made. Try again once Glasswork has restarted."));
+            return;
+        }
+
         try
         {
             switch (type)
             {
                 case "hello":
                     client.Role = request["role"]?.GetValue<string>() ?? "unknown";
+                    client.Incompatible = (request["protocolMajor"]?.GetValue<int>() ?? HostProtocol.Major) != HostProtocol.Major;
                     await client.SendAsync(Ok(id, JsonSerializer.SerializeToNode(new HostInfo(
                         HostProtocol.Major,
                         HostProtocol.Minor,
                         HostVersion,
                         Environment.ProcessId,
-                        [HostProtocol.CapabilityMyDayRead, HostProtocol.CapabilityTaskDetailRead, HostProtocol.CapabilitySubtaskComplete]), HostProtocol.Json)));
+                        [HostProtocol.CapabilityMyDayRead, HostProtocol.CapabilityTaskDetailRead, HostProtocol.CapabilitySubtaskComplete, HostProtocol.CapabilityDrain],
+                        Draining: Volatile.Read(ref _draining)), HostProtocol.Json)));
+                    break;
+                case "drain":
+                    await client.SendAsync(Ok(id, JsonSerializer.SerializeToNode(
+                        await DrainAsync(TimeSpan.FromMilliseconds(request["timeoutMs"]?.GetValue<long>() ?? 30_000)),
+                        HostProtocol.Json)));
                     break;
                 case "subscribe":
                 {
@@ -334,6 +359,57 @@ public sealed class HostServer : IAsyncDisposable
         {
             await client.SendAsync(Error(id, ex.Message));
         }
+        finally
+        {
+            if (isWrite) EndWrite();
+        }
+    }
+
+    private bool TryBeginWrite()
+    {
+        lock (_writeGate)
+        {
+            if (_draining) return false;
+            _writesInFlight++;
+            return true;
+        }
+    }
+
+    private void EndWrite()
+    {
+        lock (_writeGate) _writesInFlight--;
+    }
+
+    // Pauses writes, lets the accepted ones finish, then stops the host so an updater can
+    // replace its binaries. Abandons the drain (and resumes writes) if they do not finish in
+    // time, so a stuck write is never cut off and the host is never left half-paused.
+    private async Task<HostDrainOutcome> DrainAsync(TimeSpan timeout)
+    {
+        lock (_writeGate) _draining = true;
+        Broadcast(new JsonObject { ["type"] = "draining" });
+        var deadline = DateTime.UtcNow + timeout;
+        while (true)
+        {
+            int inFlight;
+            lock (_writeGate) inFlight = _writesInFlight;
+            if (inFlight == 0) break;
+            if (DateTime.UtcNow >= deadline)
+            {
+                lock (_writeGate) _draining = false;
+                Broadcast(new JsonObject { ["type"] = "resumed" });
+                return new HostDrainOutcome(
+                    false, $"{inFlight} accepted write(s) still in flight after {timeout.TotalMilliseconds:0} ms; the host keeps running.");
+            }
+            await Task.Delay(20).ConfigureAwait(false);
+        }
+
+        // Stop only after the reply has gone out, so the caller sees "drained" rather than a dropped pipe.
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(100).ConfigureAwait(false);
+            _stop.Cancel();
+        });
+        return new HostDrainOutcome(true, null);
     }
 
     public static string HostVersion =>
@@ -440,15 +516,17 @@ public sealed class HostServer : IAsyncDisposable
         }
     }
 
-    private void Broadcast(MyDaySnapshot snapshot)
-    {
-        ClientConnection[] targets;
-        lock (_clientLock) targets = [.. _clients];
-        var push = new JsonObject
+    private void Broadcast(MyDaySnapshot snapshot) =>
+        Broadcast(new JsonObject
         {
             ["type"] = "push",
             ["snapshot"] = JsonSerializer.SerializeToNode(snapshot, HostProtocol.Json),
-        };
+        });
+
+    private void Broadcast(JsonObject push)
+    {
+        ClientConnection[] targets;
+        lock (_clientLock) targets = [.. _clients];
         foreach (var client in targets)
             _ = client.SendAsync(push);
     }
@@ -473,6 +551,7 @@ public sealed class HostServer : IAsyncDisposable
         private readonly SemaphoreSlim _lock = new(1, 1);
         private readonly StreamWriter _writer = new(pipe, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
         public string Role { get; set; } = "unknown";
+        public bool Incompatible { get; set; }
         public Dictionary<string, string?> OpenDetails { get; } = new(StringComparer.Ordinal);
 
         public async Task SendAsync(JsonObject message)

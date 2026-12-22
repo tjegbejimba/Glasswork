@@ -158,6 +158,11 @@ public enum HostConnectionState
     Stale,
     /// <summary>The host speaks an incompatible protocol; an update or restart is required.</summary>
     Incompatible,
+    /// <summary>
+    /// The host is draining for a Glasswork update. Writes are disabled; the session reconnects
+    /// to the replacement host by itself.
+    /// </summary>
+    Updating,
     Closed,
 }
 
@@ -173,7 +178,17 @@ public sealed record HostInfo(
     int ProtocolMinor,
     string HostVersion,
     int ProcessId,
-    IReadOnlyList<string> Capabilities);
+    IReadOnlyList<string> Capabilities,
+    bool Draining = false);
+
+/// <summary>Result of asking a host to drain for an update. <see cref="Drained"/> means it accepted no more writes, finished the ones in flight and is exiting.</summary>
+public sealed record HostDrainOutcome(bool Drained, string? Message);
+
+/// <summary>
+/// What the host recorded for a command whose outcome was unknown when the connection dropped.
+/// Raised once per uncertain command, before the session accepts writes again.
+/// </summary>
+public sealed record ReconciledCommand(string CommandId, CommandStatus Status, bool Replayed, string? Message);
 
 /// <summary>
 /// One client's attachment to the shared host. Opening never blocks: connecting, starting the
@@ -196,6 +211,20 @@ public interface IHostSession : IMyDaySnapshotSource, IAsyncDisposable
     event EventHandler<MyDaySnapshot>? Changed;
 
     event EventHandler<HostConnectionState>? StateChanged;
+
+    /// <summary>
+    /// Raised for each write whose outcome was unknown when the connection dropped, after the
+    /// session reconciled it with the host by its original command id and before it is
+    /// <see cref="HostConnectionState.Live"/> again.
+    /// </summary>
+    event EventHandler<ReconciledCommand>? CommandReconciled;
+
+    /// <summary>
+    /// Asks the host to pause writes, finish the accepted ones and exit so its binaries can be
+    /// replaced (the updater's side of ADR 0029). Returns not-drained, leaving the host running
+    /// and writable, when in-flight writes do not finish within <paramref name="timeout"/>.
+    /// </summary>
+    Task<HostDrainOutcome> DrainAsync(TimeSpan timeout, CancellationToken cancellationToken);
 
     /// <summary>
     /// Removes Tasks from My Day through the host. Only a live, caught-up session may write:

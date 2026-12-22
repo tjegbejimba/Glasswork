@@ -46,6 +46,7 @@ public sealed class PipeHostClient(
         private StreamWriter? _writer;
         private long _nextId;
         private HostConnectionState _state = HostConnectionState.Connecting;
+        private volatile bool _retrySlowly;
 
         public Session(HostEndpoint endpoint, IHostLauncher launcher, HostClientInfo info, TimeSpan readTimeout)
         {
@@ -62,6 +63,26 @@ public sealed class PipeHostClient(
         public event EventHandler<MyDaySnapshot>? Changed;
         public event EventHandler<HostConnectionState>? StateChanged;
         public event EventHandler<TaskDetailSnapshot>? TaskDetailChanged;
+        public event EventHandler<ReconciledCommand>? CommandReconciled;
+
+        public async Task<HostDrainOutcome> DrainAsync(TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            if (_writer is null)
+                throw new HostUnavailableException("The Glasswork host is not connected, so it cannot be drained.");
+            // The host owns the timeout; the extra seconds only cover its reply.
+            var result = await RequestAsync(
+                "drain", new JsonObject { ["timeoutMs"] = (long)timeout.TotalMilliseconds },
+                DateTime.UtcNow + timeout + TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
+            return result.Deserialize<HostDrainOutcome>(HostProtocol.Json)
+                   ?? throw new HostUnavailableException("The Glasswork host returned an empty drain outcome.");
+        }
+
+        private sealed class OutcomeUnknownException(string message, Exception? inner = null)
+            : HostUnavailableException(message, inner);
+
+        // Writes whose acknowledgement was lost. They are reconciled with the host by their
+        // original command id before this session is allowed to write again.
+        private readonly Dictionary<string, (string Type, JsonObject Args)> _uncertain = new(StringComparer.Ordinal);
 
         public async Task<MyDaySnapshot> GetMyDayAsync(CancellationToken cancellationToken) =>
             await ReadAsync<MyDaySnapshot>("getMyDay", null, "snapshot", cancellationToken).ConfigureAwait(false);
@@ -167,13 +188,27 @@ public sealed class PipeHostClient(
                 case HostConnectionState.Incompatible:
                     throw new HostUnavailableException(
                         IncompatibleReason ?? "Glasswork host protocol is incompatible.");
+                case HostConnectionState.Updating:
+                    throw new HostUnavailableException(
+                        "Glasswork is updating and the host is not connected yet, so this change was not made.");
                 default:
                     throw new HostUnavailableException(
                         "The Glasswork host is not connected, so this change was not made.");
             }
 
-            var result = await RequestAsync(
-                type, args, DateTime.UtcNow + _readTimeout, cancellationToken).ConfigureAwait(false);
+            var commandId = (args["command"]?["commandId"] ?? args["commandId"])?.GetValue<string>();
+            var resend = args.DeepClone() as JsonObject;
+            JsonNode result;
+            try
+            {
+                result = await RequestAsync(
+                    type, args, DateTime.UtcNow + _readTimeout, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OutcomeUnknownException ex) when (commandId is not null && resend is not null && type != "getCommandOutcome")
+            {
+                lock (_gate) _uncertain[commandId] = (type, resend);
+                throw new HostUnavailableException(ex.Message, ex);
+            }
             return result.Deserialize<TOutcome>(HostProtocol.Json)
                    ?? throw new HostUnavailableException("The Glasswork host returned an empty outcome.");
         }
@@ -207,7 +242,8 @@ public sealed class PipeHostClient(
                 catch (Exception) when (!ct.IsCancellationRequested)
                 {
                     pipe?.Dispose();
-                    if (State == HostConnectionState.Live) SetState(HostConnectionState.Stale);
+                    if (State is HostConnectionState.Live or HostConnectionState.Updating or HostConnectionState.Incompatible)
+                        SetState(HostConnectionState.Stale);
                     if (DateTime.UtcNow - lastLaunch > TimeSpan.FromSeconds(3))
                     {
                         lastLaunch = DateTime.UtcNow;
@@ -236,8 +272,19 @@ public sealed class PipeHostClient(
                     FailPending();
                 }
 
-                if (State == HostConnectionState.Incompatible) break;
-                if (!ct.IsCancellationRequested) SetState(HostConnectionState.Stale);
+                if (ct.IsCancellationRequested) continue;
+                if (State == HostConnectionState.Incompatible)
+                {
+                    // The incompatible host may be replaced by a compatible one (an update), so keep trying.
+                    await SafeDelay(1000, ct).ConfigureAwait(false);
+                    continue;
+                }
+                if (_retrySlowly)
+                {
+                    _retrySlowly = false;
+                    await SafeDelay(250, ct).ConfigureAwait(false);
+                }
+                SetState(HostConnectionState.Stale);
             }
         }
 
@@ -261,15 +308,47 @@ public sealed class PipeHostClient(
             Host = host;
             if (host.ProtocolMajor != _info.ProtocolMajor)
             {
-                IncompatibleReason =
-                    $"Glasswork host speaks protocol {host.ProtocolMajor}.{host.ProtocolMinor} " +
-                    $"but this {_info.Role} client speaks {_info.ProtocolMajor}.{_info.ProtocolMinor}.";
+                IncompatibleReason = host.ProtocolMajor > _info.ProtocolMajor
+                    ? $"Update or restart the Glasswork {_info.Role} client: it speaks protocol " +
+                      $"{_info.ProtocolMajor}.{_info.ProtocolMinor} but the Glasswork host speaks {host.ProtocolMajor}.{host.ProtocolMinor}. " +
+                      "Changes are disabled until they match."
+                    : $"Update or restart the Glasswork host: it speaks protocol {host.ProtocolMajor}.{host.ProtocolMinor} " +
+                      $"but this {_info.Role} client speaks {_info.ProtocolMajor}.{_info.ProtocolMinor}. " +
+                      "Changes are disabled until they match.";
                 SetState(HostConnectionState.Incompatible);
+                return;
+            }
+            IncompatibleReason = null;
+            if (host.Draining)
+            {
+                _retrySlowly = true;
+                SetState(HostConnectionState.Updating);
                 return;
             }
 
             var first = await RequestAsync("subscribe", null, deadline, ct).ConfigureAwait(false);
             var snapshot = first.Deserialize<MyDaySnapshot>(HostProtocol.Json)!;
+
+            // An uncertain write is settled with the host (by its original command id) before
+            // this session may write again; only then is it Live.
+            KeyValuePair<string, (string Type, JsonObject Args)>[] uncertain;
+            lock (_gate) uncertain = [.. _uncertain];
+            foreach (var (commandId, (type, args)) in uncertain)
+            {
+                var request = type == "removeFromMyDay"
+                    ? new JsonObject { ["commandId"] = commandId }
+                    : args.DeepClone() as JsonObject;
+                var settled = await RequestAsync(
+                    type == "removeFromMyDay" ? "getCommandOutcome" : type, request, deadline, ct).ConfigureAwait(false);
+                var status = settled["status"]?.GetValue<string>() ?? "Unknown";
+                lock (_gate) _uncertain.Remove(commandId);
+                CommandReconciled?.Invoke(this, new ReconciledCommand(
+                    commandId,
+                    Enum.TryParse<CommandStatus>(status, out var parsed) ? parsed : CommandStatus.Unknown,
+                    settled["replayed"]?.GetValue<bool>() ?? false,
+                    settled["message"]?.GetValue<string>()));
+            }
+
             SetState(HostConnectionState.Live);
             Changed?.Invoke(this, snapshot);
 
@@ -296,6 +375,28 @@ public sealed class PipeHostClient(
                 try { node = JsonNode.Parse(line); }
                 catch (JsonException) { continue; }
                 if (node is not JsonObject obj) continue;
+
+                if (obj["type"]?.GetValue<string>() == "draining")
+                {
+                    SetState(HostConnectionState.Updating);
+                    continue;
+                }
+
+                if (obj["type"]?.GetValue<string>() == "resumed")
+                {
+                    // The drain was abandoned: take a fresh snapshot, then hand writes back.
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            var again = await RequestAsync("subscribe", null, DateTime.UtcNow + _readTimeout, ct).ConfigureAwait(false);
+                            if (State == HostConnectionState.Updating) SetState(HostConnectionState.Live);
+                            if (again.Deserialize<MyDaySnapshot>(HostProtocol.Json) is { } fresh) Changed?.Invoke(this, fresh);
+                        }
+                        catch (Exception) { /* a lost connection reconnects through the main loop */ }
+                    }, CancellationToken.None);
+                    continue;
+                }
 
                 if (obj["type"]?.GetValue<string>() == "detailPush")
                 {
@@ -357,7 +458,7 @@ public sealed class PipeHostClient(
             {
                 lock (_gate) _pending.Remove(id);
                 ct.ThrowIfCancellationRequested();
-                throw new HostUnavailableException($"The Glasswork host did not answer '{type}' in time.");
+                throw new OutcomeUnknownException($"The Glasswork host did not answer '{type}' in time.");
             }
             return await tcs.Task.ConfigureAwait(false) ?? new JsonObject();
         }
@@ -372,7 +473,7 @@ public sealed class PipeHostClient(
             }
             _writer = null;
             foreach (var tcs in pending)
-                tcs.TrySetException(new HostUnavailableException("Lost the connection to the Glasswork host."));
+                tcs.TrySetException(new OutcomeUnknownException("Lost the connection to the Glasswork host."));
         }
 
         private void SetState(HostConnectionState state)
