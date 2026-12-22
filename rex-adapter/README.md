@@ -27,3 +27,8 @@ rex.plugin{
 The bridge starts the host on demand and the host exits after its last client leaves. When the
 host is unreachable or incompatible the block shows the state and stays read-only; it never reads
 the Vault or UI state itself.
+
+The bridge also accepts a `remove` JSON line on stdin (`commandId`, `observedDay`, `targets[]` of
+`taskId`/`observedRevision`) and answers with an `outcome` line. While disconnected it answers
+`Failed`; nothing is queued. The block itself has no dismissal key yet: it stays stale/read-only
+until the Rex-side gesture is verified on a real Rex install.

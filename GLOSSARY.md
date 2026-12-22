@@ -130,6 +130,8 @@
 | **Host session** | One client's non-blocking attachment to the Shared host (`IHostSession`): Connecting, Live, Stale, Incompatible or Closed. Reads succeed only while Live; there is no direct-file fallback. | host connection, client session |
 | **My Day snapshot** | The host-composed, revisioned, dismissal-aware My Day (`MyDaySnapshot`: Today, Recently completed, Suggestions) that both clients render. Built by the pure, clock-injected `MyDayComposer`; the host pushes a new revision only when the composed content changes (including local-day rollover). | host snapshot, composed My Day |
 | **Rex adapter** | The opt-in `RexAdapter\` Lua block shipped beside the app that renders the My Day snapshot read-only in Rex through `Glasswork.Host.exe bridge`. Installation never edits Rex configuration; the user loads it explicitly. | Rex block, Rex plugin |
+| **My Day removal command** | The host's guarded, idempotent `RemoveFromMyDayAsync` (by command id): a due-only dismissal changes only DevBox-local UI State; a pinned removal clears the pin and records the dismissal, reporting `Committed` only after both stores persist, `Conflict` when the observed day or Task revision no longer matches. | dismiss API, remove call |
+| **Dismissal intent** | The host's durable journal entry (beside the UI State file) recorded before a pinned-and-due removal touches either store, so an interrupted removal can be recovered. Recovery completes only if the original local day and expected Task state still match; otherwise it becomes an explicit conflict and nothing is overwritten. | pending removal, undo log |
 
 ## Naming conventions
 

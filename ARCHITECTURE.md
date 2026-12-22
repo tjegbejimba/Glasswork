@@ -411,11 +411,22 @@ per Vault + UI State pair. See ADR 0029.
   proxy, and the opt-in `RexAdapter\` files.
 - **Speaks to**: Vault Sync and Index (watches and reads Task files), UI State
   (dismissals), and Presentation (native My Day consumes it via `App.Host`).
-- **Does not own**: Task prose, UI State storage, or Rex configuration. This
-  slice is read-only; dismissal sync, Task Detail and completion are later slices.
+- **Does not own**: Task prose, UI State storage, or Rex configuration. My Day
+  dismissal/removal is routed here (#635); Task Detail and completion are later slices.
 - **Boundary rule**: native My Day never falls back to reading files directly
-  when the host is unavailable; it shows the session state instead. Mutations
-  still happen in the native process until the later slices route them here.
+  when the host is unavailable; it shows the session state instead. Other
+  mutations still happen in the native process until later slices route them here.
+- **Dismissal and removal**: `RemoveFromMyDayAsync` is a guarded, idempotent
+  command (`MyDayRemoval`). A due-only dismissal writes only DevBox-local UI
+  State. A pinned removal clears the pin (revision-guarded Task write) and
+  records the dismissal; the host journals a **dismissal intent** beside the UI
+  State file first and reports `Committed` only after both stores persist.
+  Recovery after interruption completes only if the original local day and the
+  expected Task revision still match; otherwise the outcome is an explicit
+  `Conflict` and nothing is overwritten. The host also watches the UI State file
+  so dismissals from any path reach every client. After a missed event a client
+  fetches a fresh snapshot before writes resume; while not Live, writes are
+  rejected (no offline queue).
 
 ## Cross-cutting
 
