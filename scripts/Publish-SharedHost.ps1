@@ -26,3 +26,28 @@ function Publish-GlassworkSharedHost {
     if ($LASTEXITCODE -ne 0) { throw "Shared host publish failed" }
     Add-GlassworkRexAdapter -RepoRoot $RepoRoot -PublishDirectory $PublishDirectory
 }
+# Asks the installed host to drain (pause writes, finish accepted ones, exit) so publishing can
+# replace its binaries. It never kills the host: a host that cannot drain fails the publish.
+function Invoke-GlassworkHostDrain {
+    param(
+        [Parameter(Mandatory = $true)][string]$InstallDir,
+        [string]$RuntimeDirectory = $(
+            if ($env:GLASSWORK_HOST_RUNTIME_DIR) { $env:GLASSWORK_HOST_RUNTIME_DIR }
+            else { Join-Path $env:LOCALAPPDATA "Glasswork\host-runtime" }
+        ),
+        [int]$TimeoutSec = 60,
+        [scriptblock]$Drain = {
+            param($hostExe, $installDir, $runtimeDir, $timeoutMs)
+            $output = & $hostExe drain --install-dir $installDir --runtime-dir $runtimeDir --timeout-ms $timeoutMs 2>&1
+            [pscustomobject]@{ ExitCode = $LASTEXITCODE; Message = "$($output | Where-Object { $_ } | Select-Object -Last 1)" }
+        }
+    )
+
+    $ErrorActionPreference = "Stop"
+    $hostExe = Join-Path $InstallDir "Host\Glasswork.Host.exe"
+    if (!(Test-Path $hostExe)) { return }
+    $result = & $Drain $hostExe $InstallDir $RuntimeDirectory ($TimeoutSec * 1000)
+    if ($result.ExitCode -ne 0) {
+        throw "The running Glasswork host did not drain, so it was left running and nothing was replaced: $($result.Message)"
+    }
+}

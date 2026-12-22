@@ -132,6 +132,40 @@ Describe "Add-GlassworkRexAdapter" {
         Get-ChildItem $rexConfigDirectory | Should -HaveCount 1
     }
 
+    It "drains the installed host before publishing and never kills it" {
+        $installDir = Join-Path $TestDrive "install"
+        New-Item -ItemType Directory -Path (Join-Path $installDir "Host") -Force | Out-Null
+        Set-Content -Path (Join-Path $installDir "Host\Glasswork.Host.exe") -Value "host"
+        $script:calls = @()
+
+        Invoke-GlassworkHostDrain -InstallDir $installDir -RuntimeDirectory "rt" -TimeoutSec 7 -Drain {
+            param($hostExe, $install, $runtime, $timeoutMs)
+            $script:calls += "$runtime|$timeoutMs"
+            [pscustomobject]@{ ExitCode = 0; Message = "drained" }
+        }
+
+        $script:calls | Should -Be @("rt|7000")
+        Get-Content (Join-Path $scriptRoot "scripts\publish.ps1") -Raw | Should -Not -Match "Get-Process -Name Glasswork,\s*Glasswork\.Host"
+    }
+
+    It "fails the publish when the host cannot drain instead of replacing a running host" {
+        $installDir = Join-Path $TestDrive "install-busy"
+        New-Item -ItemType Directory -Path (Join-Path $installDir "Host") -Force | Out-Null
+        Set-Content -Path (Join-Path $installDir "Host\Glasswork.Host.exe") -Value "host"
+
+        {
+            Invoke-GlassworkHostDrain -InstallDir $installDir -Drain {
+                [pscustomobject]@{ ExitCode = 1; Message = "1 accepted write(s) still in flight" }
+            }
+        } | Should -Throw "*did not drain*"
+    }
+
+    It "does nothing when no host is installed" {
+        $script:calls = @()
+        Invoke-GlassworkHostDrain -InstallDir (Join-Path $TestDrive "fresh") -Drain { $script:calls += "called" }
+        $script:calls | Should -HaveCount 0
+    }
+
     It "never writes the Rex config from any packaging script" {
         $scriptRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
         foreach ($script in "publish.ps1", "Publish-SharedHost.ps1", "New-ReleasePackage.ps1") {
