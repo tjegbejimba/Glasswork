@@ -243,6 +243,12 @@ public sealed class HostServer : IAsyncDisposable
                     var command = request["command"].Deserialize<RemoveFromMyDayCommand>(HostProtocol.Json)
                         ?? throw new JsonException("Missing command.");
                     var outcome = _removal.Execute(command);
+                    // A conflict means disk moved on; do not wait for the watcher to say so.
+                    foreach (var target in command.Targets)
+                    {
+                        try { _index.OnFileChangedOnDisk(target.TaskId); }
+                        catch { Volatile.Write(ref _needsRehydrate, 1); }
+                    }
                     // Publish after the commit so peers see it before the caller's acknowledgement.
                     var snapshot = Publish();
                     await client.SendAsync(Ok(id, JsonSerializer.SerializeToNode(

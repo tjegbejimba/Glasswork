@@ -164,6 +164,7 @@ public partial class MyDayViewModel : ObservableObject
                 Refreshing?.Invoke();
                 if (snapshot is not null)
                 {
+                    _hostLocalDay = snapshot.LocalDay;
                     using var trace = _performanceTracer.BeginSpan("my_day.refresh_data");
                     ApplyComposition(Glasswork.Core.Host.MyDaySnapshotHydrator.ToComposition(snapshot), trace);
                     if (_hostError is not null && ErrorMessage == _hostError) ErrorMessage = null;
@@ -372,6 +373,12 @@ public partial class MyDayViewModel : ObservableObject
     {
         if (task is null) return;
 
+        if (_snapshotSource is Glasswork.Core.Host.IHostSession host)
+        {
+            _ = RemoveViaHostAsync(host, task);
+            return;
+        }
+
         var failures = new List<string>();
         // A PBI container's X removes the WHOLE group: apply the removal plan to each
         // nested child (so the group leaves My Day) and to the container PBI itself (so
@@ -401,6 +408,52 @@ public partial class MyDayViewModel : ObservableObject
 
         FinishMutation(failures);
     }
+
+    /// <summary>
+    /// Native removal when the shared host is attached (ADR 0029): the host applies the same
+    /// removal plan, persists dismissals in DevBox-local UI state and recovers an interrupted
+    /// pinned removal. A success is only ever the host's committed outcome; a conflict or an
+    /// unreachable host is shown and the view is refreshed from the host, never patched locally.
+    /// </summary>
+    private async System.Threading.Tasks.Task RemoveViaHostAsync(
+        Glasswork.Core.Host.IHostSession host,
+        GlassworkTask task)
+    {
+        var targets = MyDayRemovalPolicy.RemovalTargets(task)
+            .Select(target => new Glasswork.Core.Host.RemovalTarget(target.Id, target.ResourceRevision))
+            .ToList();
+        var command = new Glasswork.Core.Host.RemoveFromMyDayCommand(
+            $"native-{Guid.NewGuid():N}",
+            _hostLocalDay ?? DateTime.Today.ToString("yyyy-MM-dd"),
+            targets);
+
+        string? error = null;
+        try
+        {
+            var outcome = await host.RemoveFromMyDayAsync(command, default);
+            if (outcome.Status != Glasswork.Core.Host.CommandStatus.Committed)
+            {
+                var detail = string.Join(
+                    " ",
+                    outcome.Targets
+                        .Where(t => t.Status != Glasswork.Core.Host.CommandStatus.Committed && t.Message is not null)
+                        .Select(t => t.Message!)
+                        .Append(outcome.Message ?? string.Empty)
+                        .Where(s => s.Length > 0)
+                        .Distinct());
+                error = $"Remove from My Day for \"{task.Title}\" was not applied. {detail} The view was refreshed.".Trim();
+            }
+        }
+        catch (Exception ex) when (ex is Glasswork.Core.Host.HostUnavailableException or OperationCanceledException)
+        {
+            error = $"Remove from My Day for \"{task.Title}\" was not applied: {ex.Message}";
+        }
+
+        ErrorMessage = error;
+        Refresh();
+    }
+
+    private string? _hostLocalDay;
 
     /// <summary>
     /// Durably clears the Task's own due date. Unlike <see cref="RemoveFromMyDay"/> — which

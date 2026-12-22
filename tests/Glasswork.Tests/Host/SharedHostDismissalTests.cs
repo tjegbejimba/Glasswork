@@ -47,6 +47,68 @@ public sealed class SharedHostDismissalTests
         CollectionAssert.AreEqual(before, File.ReadAllBytes(taskFile));
     }
 
+    [TestMethod]
+    public async Task NativeMyDayRemoval_GoesThroughTheHost_RemovesFromBothClients_AndKeepsTheTaskFile()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("due-only", "Due yesterday", due: h.D(-1));
+        h.WriteTask("pinned-due", "Pinned and due", due: h.D(-1), myDay: h.D(0));
+        h.WriteTask("anchor", "Anchor", myDay: h.D(0));
+        var dueOnlyBytes = File.ReadAllBytes(Path.Combine(h.TodoPath, "due-only.md"));
+        var rex = await h.OpenLiveAsync("rex");
+        var rexSeen = new List<MyDaySnapshot>();
+        rex.Changed += (_, s) => { lock (rexSeen) rexSeen.Add(s); };
+        var native = h.Open("native");
+        var vm = NativeViewModel(h, native);
+        vm.Refresh();
+        Assert.IsTrue(await HostTestHarness.WaitUntilAsync(() => vm.TodayTasks.Count == 3));
+
+        vm.RemoveFromMyDayCommand.Execute(vm.TodayTasks.Single(t => t.Id == "due-only"));
+        vm.RemoveFromMyDayCommand.Execute(vm.TodayTasks.Single(t => t.Id == "pinned-due"));
+
+        Assert.IsTrue(await HostTestHarness.WaitUntilAsync(() =>
+            vm.TodayTasks.Select(t => t.Id).SequenceEqual(["anchor"])));
+        Assert.IsTrue(await HostTestHarness.WaitUntilAsync(() =>
+        {
+            lock (rexSeen) return rexSeen.Count > 0 && rexSeen[^1].Today.Select(r => r.TaskId).SequenceEqual(["anchor"]);
+        }));
+        CollectionAssert.AreEqual(dueOnlyBytes, File.ReadAllBytes(Path.Combine(h.TodoPath, "due-only.md")));
+        Assert.DoesNotContain("my_day", File.ReadAllText(Path.Combine(h.TodoPath, "pinned-due.md")));
+        Assert.IsNull(vm.ErrorMessage);
+        h.TrackHost(native);
+    }
+
+    [TestMethod]
+    public async Task NativeMyDayRemoval_OfAStaleRow_ShowsTheConflictAndRefreshesWithoutOverwriting()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("pinned", "Pinned", myDay: h.D(0), body: "v1");
+        var native = h.Open("native");
+        var vm = NativeViewModel(h, native);
+        vm.Refresh();
+        Assert.IsTrue(await HostTestHarness.WaitUntilAsync(() => vm.TodayTasks.Count == 1));
+        var row = vm.TodayTasks[0];
+        var staleRevision = row.ResourceRevision;
+        h.WriteTask("pinned", "Pinned", myDay: h.D(0), body: "v2 newer");
+
+        vm.RemoveFromMyDayCommand.Execute(row);
+
+        Assert.IsTrue(await HostTestHarness.WaitUntilAsync(() => vm.ErrorMessage is not null));
+        StringAssert.Contains(File.ReadAllText(Path.Combine(h.TodoPath, "pinned.md")), "v2 newer");
+        Assert.IsTrue(await HostTestHarness.WaitUntilAsync(() =>
+            vm.TodayTasks.Count == 1 && vm.TodayTasks[0].ResourceRevision != staleRevision));
+        h.TrackHost(native);
+    }
+
+    private static Glasswork.ViewModels.MyDayViewModel NativeViewModel(HostTestHarness h, IMyDaySnapshotSource source)
+    {
+        var vault = new Glasswork.Core.Services.VaultService(h.TodoPath);
+        var index = new Glasswork.Core.Services.IndexService(vault);
+        index.EnsureLoaded();
+        return new Glasswork.ViewModels.MyDayViewModel(
+            vault, new Glasswork.Core.Services.TaskService(vault, index), index, null, null, null, source);
+    }
+
     private sealed class NeverLauncher : IHostLauncher
     {
         public void Start(HostEndpoint endpoint) { }
