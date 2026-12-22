@@ -41,6 +41,46 @@ public interface IMyDaySnapshotSource
     Task<MyDaySnapshot> GetMyDayAsync(CancellationToken cancellationToken);
 }
 
+/// <summary>
+/// One Task a removal acts on. <see cref="ObservedRevision"/> is the Resource Revision the
+/// client displayed; the host uses it to refuse clearing a pin from a Task that has changed.
+/// </summary>
+public sealed record RemovalTarget(string TaskId, string? ObservedRevision);
+
+/// <summary>
+/// Remove Tasks from My Day for the day the client is looking at. <see cref="CommandId"/> is the
+/// client's idempotency key: resubmitting or reconciling it never repeats the removal.
+/// </summary>
+public sealed record RemoveFromMyDayCommand(
+    string CommandId,
+    string ObservedDay,
+    IReadOnlyList<RemovalTarget> Targets);
+
+public enum CommandStatus
+{
+    /// <summary>Every target is removed and its changes are durable.</summary>
+    Committed,
+    /// <summary>
+    /// The day or a Task changed since the client looked, or a recovery could not safely
+    /// finish. Nothing was overwritten; <see cref="CommandOutcome.Snapshot"/> is fresh.
+    /// </summary>
+    Conflict,
+    /// <summary>The host could not persist the change. The intent is retained for recovery.</summary>
+    Failed,
+    /// <summary>The host has no record of this command.</summary>
+    Unknown,
+}
+
+public sealed record TargetOutcome(string TaskId, CommandStatus Status, string? Message);
+
+public sealed record CommandOutcome(
+    string CommandId,
+    CommandStatus Status,
+    bool Replayed,
+    IReadOnlyList<TargetOutcome> Targets,
+    string? Message,
+    MyDaySnapshot? Snapshot);
+
 public enum HostConnectionState
 {
     /// <summary>Starting or attaching to the host; no snapshot yet.</summary>
@@ -89,6 +129,17 @@ public interface IHostSession : IMyDaySnapshotSource, IAsyncDisposable
     event EventHandler<MyDaySnapshot>? Changed;
 
     event EventHandler<HostConnectionState>? StateChanged;
+
+    /// <summary>
+    /// Removes Tasks from My Day through the host. Only a live, caught-up session may write:
+    /// otherwise this throws <see cref="HostUnavailableException"/>. There is no offline queue
+    /// and no direct file fallback. If the connection drops mid-command the exception means
+    /// "outcome unknown": call <see cref="GetCommandOutcomeAsync"/> with the same command id.
+    /// </summary>
+    Task<CommandOutcome> RemoveFromMyDayAsync(RemoveFromMyDayCommand command, CancellationToken cancellationToken);
+
+    /// <summary>What the host recorded for a command id, or <see cref="CommandStatus.Unknown"/>.</summary>
+    Task<CommandOutcome> GetCommandOutcomeAsync(string commandId, CancellationToken cancellationToken);
 }
 
 public interface IGlassworkHostClient

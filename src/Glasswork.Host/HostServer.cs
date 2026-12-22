@@ -13,7 +13,8 @@ public sealed record HostServerOptions(
     string UiStatePath,
     TimeSpan IdleTimeout,
     TimeSpan RolloverPoll,
-    TimeProvider Clock);
+    TimeProvider Clock,
+    Action<string>? Checkpoint = null);
 
 /// <summary>
 /// The shared local host (ADR 0029): one same-user process per Vault + UI state that composes
@@ -34,6 +35,7 @@ public sealed class HostServer : IAsyncDisposable
     private readonly FileWatcherService _vaultWatcher;
     private readonly FileSystemWatcher _uiStateWatcher;
     private readonly Debouncer _recompute;
+    private readonly MyDayRemoval _removal;
     private MyDaySnapshot? _current;
     private string? _currentFingerprint;
     private long _revision;
@@ -53,6 +55,13 @@ public sealed class HostServer : IAsyncDisposable
         _index = new IndexService(_vault);
         _index.EnsureLoaded();
         _query = new WarmIndexTaskQuery(_index, new BacklinkIndex());
+        _removal = new MyDayRemoval(
+            _vault,
+            new ResourceMutationService(paths.TaskDirectory, _vault),
+            options.UiStatePath,
+            options.Clock,
+            options.Checkpoint);
+        _removal.RecoverPending();
 
         _recompute = new Debouncer(TimeSpan.FromMilliseconds(100), RecomputeAfterChange);
         _vaultWatcher = new FileWatcherService(paths.TaskDirectory);
@@ -229,6 +238,24 @@ public sealed class HostServer : IAsyncDisposable
                     await client.SendAsync(Ok(id, JsonSerializer.SerializeToNode(snapshot, HostProtocol.Json)));
                     break;
                 }
+                case "removeFromMyDay":
+                {
+                    var command = request["command"].Deserialize<RemoveFromMyDayCommand>(HostProtocol.Json)
+                        ?? throw new JsonException("Missing command.");
+                    var outcome = _removal.Execute(command);
+                    // Publish after the commit so peers see it before the caller's acknowledgement.
+                    var snapshot = Publish();
+                    await client.SendAsync(Ok(id, JsonSerializer.SerializeToNode(
+                        outcome with { Snapshot = snapshot }, HostProtocol.Json)));
+                    break;
+                }
+                case "getCommandOutcome":
+                {
+                    var outcome = _removal.Lookup(request["commandId"]?.GetValue<string>() ?? "");
+                    await client.SendAsync(Ok(id, JsonSerializer.SerializeToNode(
+                        outcome with { Snapshot = Publish() }, HostProtocol.Json)));
+                    break;
+                }
                 case "getMyDay":
                     await client.SendAsync(Ok(id, JsonSerializer.SerializeToNode(
                         Publish(), HostProtocol.Json)));
@@ -237,6 +264,12 @@ public sealed class HostServer : IAsyncDisposable
                     await client.SendAsync(Error(id, $"Unknown request '{type}'."));
                     break;
             }
+        }
+        catch (HostInterruptedException)
+        {
+            // Simulates the host dying mid-command: no reply, no further work.
+            client.Dispose();
+            _stop.Cancel();
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

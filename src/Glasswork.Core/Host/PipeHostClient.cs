@@ -91,6 +91,41 @@ public sealed class PipeHostClient(
             }
         }
 
+        public Task<CommandOutcome> RemoveFromMyDayAsync(
+            RemoveFromMyDayCommand command, CancellationToken cancellationToken) =>
+            WriteAsync("removeFromMyDay", new JsonObject
+            {
+                ["command"] = JsonSerializer.SerializeToNode(command, HostProtocol.Json),
+            }, cancellationToken);
+
+        public Task<CommandOutcome> GetCommandOutcomeAsync(
+            string commandId, CancellationToken cancellationToken) =>
+            WriteAsync("getCommandOutcome", new JsonObject { ["commandId"] = commandId }, cancellationToken);
+
+        // Writes never wait for a reconnect and are never queued: only a Live session (attached
+        // and already caught up with a fresh snapshot) may send one.
+        private async Task<CommandOutcome> WriteAsync(
+            string type, JsonObject args, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            switch (State)
+            {
+                case HostConnectionState.Live:
+                    break;
+                case HostConnectionState.Incompatible:
+                    throw new HostUnavailableException(
+                        IncompatibleReason ?? "Glasswork host protocol is incompatible.");
+                default:
+                    throw new HostUnavailableException(
+                        "The Glasswork host is not connected, so this change was not made.");
+            }
+
+            var result = await RequestAsync(
+                type, args, DateTime.UtcNow + _readTimeout, cancellationToken).ConfigureAwait(false);
+            return result.Deserialize<CommandOutcome>(HostProtocol.Json)
+                   ?? throw new HostUnavailableException("The Glasswork host returned an empty outcome.");
+        }
+
         public async ValueTask DisposeAsync()
         {
             if (!_cts.IsCancellationRequested) _cts.Cancel();
