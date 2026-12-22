@@ -267,7 +267,15 @@ public interface IGlassworkHostClient
 }
 
 public class HostUnavailableException(string message, Exception? inner = null)
-    : Exception(message, inner);
+    : Exception(message, inner)
+{
+    /// <summary>
+    /// True when the request was sent but its acknowledgement was lost: the host may have
+    /// committed it. Never report such a write as "not applied" until
+    /// <see cref="IHostSession.CommandReconciled"/> delivers the settled outcome.
+    /// </summary>
+    public bool OutcomeUnknown { get; init; }
+}
 
 /// <summary>The host answered but refused the request, so retrying the same request cannot help.</summary>
 public sealed class HostRejectedException(string message) : HostUnavailableException(message);

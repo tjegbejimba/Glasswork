@@ -83,11 +83,14 @@ if (mode == "complete")
 }
 
 var rollover = int.TryParse(Arg("--rollover-poll-ms"), out var rolloverMs) ? rolloverMs : 30_000;
+IDisposable? registration = null;
 await using var server = new HostServer(new HostServerOptions(
-    vault, uiState, TimeSpan.FromMilliseconds(idle), TimeSpan.FromMilliseconds(rollover), TimeProvider.System));
-using var registration = HostRuntimeDirectory.Register(
-    runtimeDir, new RegisteredHost(Environment.ProcessId, vault, uiState, AppContext.BaseDirectory));
+    vault, uiState, TimeSpan.FromMilliseconds(idle), TimeSpan.FromMilliseconds(rollover), TimeProvider.System,
+    // Registered only once this process owns the endpoint, so a duplicate never appears as a live host.
+    OnClaimed: () => registration = HostRuntimeDirectory.Register(
+        runtimeDir, new RegisteredHost(Environment.ProcessId, vault, uiState, AppContext.BaseDirectory))));
 await server.RunAsync(CancellationToken.None);
+registration?.Dispose();
 return 0;
 
 // Updater entry point: drains every registered host running from --install-dir, then waits for
@@ -228,6 +231,24 @@ static async Task<int> RunBridgeAsync(string vault, string uiState, int idleTime
     await using var session = new PipeHostClient(new HostEndpoint(vault, uiState), launcher)
         .Open(new HostClientInfo("rex", version));
     var gate = new object();
+    var leaveGate = new object();
+    var pendingCommands = 0;
+    var leaving = false;
+    void LeaveIfDrained()
+    {
+        lock (leaveGate)
+        {
+            if (leaving && pendingCommands == 0) Environment.Exit(0);
+        }
+    }
+
+    void BeginCommand() { lock (leaveGate) pendingCommands++; }
+    void EndCommand()
+    {
+        lock (leaveGate) pendingCommands--;
+        LeaveIfDrained();
+    }
+
     void Emit(object message)
     {
         var line = JsonSerializer.Serialize(message, HostProtocol.Json);
@@ -243,8 +264,14 @@ static async Task<int> RunBridgeAsync(string vault, string uiState, int idleTime
     {
         Emit(new { type = "state", state = state.ToString(), reason = session.IncompatibleReason });
         // Leave so the updater can replace this executable; Rex restarts the bridge afterwards and
-        // the new session takes a fresh snapshot.
-        if (state == HostConnectionState.Updating) Environment.Exit(0);
+        // the new session takes a fresh snapshot. Commands already sent get their reply first,
+        // bounded so a stuck one cannot hold the updater up.
+        if (state == HostConnectionState.Updating)
+        {
+            lock (leaveGate) leaving = true;
+            _ = Task.Delay(TimeSpan.FromSeconds(10)).ContinueWith(_ => Environment.Exit(0));
+            LeaveIfDrained();
+        }
     };
     Emit(new { type = "state", state = session.State.ToString(), reason = session.IncompatibleReason });
 
@@ -269,6 +296,7 @@ static async Task<int> RunBridgeAsync(string vault, string uiState, int idleTime
                 try { command = node.Deserialize<RemoveFromMyDayCommand>(HostProtocol.Json); }
                 catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException) { continue; }
                 if (command is null) continue;
+                BeginCommand();
                 try
                 {
                     var outcome = await session.RemoveFromMyDayAsync(command, CancellationToken.None);
@@ -278,6 +306,7 @@ static async Task<int> RunBridgeAsync(string vault, string uiState, int idleTime
                 {
                     Emit(new { type = "outcome", outcome = new { commandId = command.CommandId, status = "Failed", message = ex.Message } });
                 }
+                finally { EndCommand(); }
                 break;
             }
             case "completeSubtask":
@@ -286,6 +315,7 @@ static async Task<int> RunBridgeAsync(string vault, string uiState, int idleTime
                 try { command = node.Deserialize<CompleteSubtaskCommand>(HostProtocol.Json); }
                 catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException) { continue; }
                 if (command is null) continue;
+                BeginCommand();
                 try
                 {
                     var outcome = await session.CompleteSubtaskAsync(command, CancellationToken.None);
@@ -295,6 +325,7 @@ static async Task<int> RunBridgeAsync(string vault, string uiState, int idleTime
                 {
                     Emit(new { type = "completionError", commandId = command.CommandId, message = ex.Message });
                 }
+                finally { EndCommand(); }
                 break;
             }
             case "openDetail" when node["taskId"]?.GetValue<string>() is { Length: > 0 } taskId:

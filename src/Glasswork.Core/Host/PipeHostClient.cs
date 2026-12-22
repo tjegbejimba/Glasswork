@@ -207,7 +207,7 @@ public sealed class PipeHostClient(
             catch (OutcomeUnknownException ex) when (commandId is not null && resend is not null && type != "getCommandOutcome")
             {
                 lock (_gate) _uncertain[commandId] = (type, resend);
-                throw new HostUnavailableException(ex.Message, ex);
+                throw new HostUnavailableException(ex.Message, ex) { OutcomeUnknown = true };
             }
             return result.Deserialize<TOutcome>(HostProtocol.Json)
                    ?? throw new HostUnavailableException("The Glasswork host returned an empty outcome.");

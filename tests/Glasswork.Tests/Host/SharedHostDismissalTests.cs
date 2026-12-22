@@ -198,8 +198,9 @@ public sealed class SharedHostDismissalTests
         var view = await session.GetMyDayAsync(CancellationToken.None);
         var command = Remove(view, "pinned-due");
 
-        await Assert.ThrowsExactlyAsync<HostUnavailableException>(
+        var unknown = await Assert.ThrowsExactlyAsync<HostUnavailableException>(
             () => session.RemoveFromMyDayAsync(command, CancellationToken.None));
+        Assert.IsTrue(unknown.OutcomeUnknown, "A lost acknowledgement must be distinguishable from a refused write.");
         await host.DisposeAsync();
         Assert.DoesNotContain("my_day", File.ReadAllText(Path.Combine(h.TodoPath, "pinned-due.md")));
         Assert.DoesNotContain("dismissed.", ReadUiState(h), "The dismissal was never saved.");
@@ -213,6 +214,95 @@ public sealed class SharedHostDismissalTests
         AssertUnrelatedUiStatePreserved(h);
         var fresh = await session.GetMyDayAsync(CancellationToken.None);
         CollectionAssert.AreEqual(new[] { "anchor" }, fresh.Today.Select(r => r.TaskId).ToArray());
+    }
+
+    [TestMethod]
+    public async Task ACorruptRemovalJournal_IsSetAsideAndRefusesNewRemovalsInsteadOfBeingOverwritten()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("due-only", "Due yesterday", due: h.D(-1));
+        h.WriteTask("anchor", "Anchor", myDay: h.D(0));
+        var journal = Path.ChangeExtension(Path.GetFullPath(h.UiStatePath), ".host-intents.json");
+        File.WriteAllText(journal, "{ \"intents\": [ {truncated");
+        await using var host = StartHost(h, ClockFor(h));
+        await using var session = OpenSession(h);
+        await WaitLiveAsync(session);
+        var view = await session.GetMyDayAsync(CancellationToken.None);
+
+        var outcome = await session.RemoveFromMyDayAsync(Remove(view, "due-only"), CancellationToken.None);
+
+        Assert.AreNotEqual(CommandStatus.Committed, outcome.Status);
+        StringAssert.Contains(outcome.Message ?? string.Empty, "corrupt");
+        var aside = Directory.GetFiles(Path.GetDirectoryName(journal)!, Path.GetFileName(journal) + ".corrupt-*");
+        Assert.HasCount(1, aside);
+        Assert.AreEqual("{ \"intents\": [ {truncated", File.ReadAllText(aside[0]));
+        Assert.IsFalse(File.Exists(journal), "No new journal may be written while the corrupt one is unhandled.");
+    }
+
+    [TestMethod]
+    public async Task ASecondHostForTheSameEndpoint_ClaimsNothingAndNeverRegistersOrRecovers()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("anchor", "Anchor", myDay: h.D(0));
+        var clock = ClockFor(h);
+        await using var first = StartHost(h, clock);
+        await using var session = OpenSession(h);
+        await WaitLiveAsync(session);
+        var claimed = 0;
+        var second = new HostServer(new HostServerOptions(
+            h.VaultRoot, h.UiStatePath, TimeSpan.FromMinutes(5), TimeSpan.FromMilliseconds(50), clock,
+            OnClaimed: () => Interlocked.Increment(ref claimed)));
+
+        Assert.IsFalse(await second.RunAsync(CancellationToken.None));
+        await second.DisposeAsync();
+
+        Assert.AreEqual(0, claimed);
+    }
+
+    [TestMethod]
+    public async Task AConnectedClientThatHasNotSubscribedYet_KeepsAnIdleHostAlive()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("anchor", "Anchor", myDay: h.D(0));
+        await using var server = new HostServer(new HostServerOptions(
+            h.VaultRoot, h.UiStatePath, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(50), ClockFor(h)));
+        var run = server.RunAsync(CancellationToken.None);
+        await using var pipe = new System.IO.Pipes.NamedPipeClientStream(
+            ".", h.Endpoint.PipeName, System.IO.Pipes.PipeDirection.InOut,
+            System.IO.Pipes.PipeOptions.Asynchronous | System.IO.Pipes.PipeOptions.CurrentUserOnly);
+        await pipe.ConnectAsync(5000);
+
+        await Task.Delay(1500);
+
+        Assert.IsFalse(run.IsCompleted, "A connected client must hold the host open.");
+    }
+
+    [TestMethod]
+    public async Task OutcomeWatch_DeliversTheSettledOutcomeOfAWriteWhoseAcknowledgementWasLost()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("pinned-due", "Pinned and due", due: h.D(-1), myDay: h.D(0));
+        h.WriteTask("anchor", "Anchor", myDay: h.D(0));
+        var clock = ClockFor(h);
+        var host = StartHost(h, clock, interruptAt: "pin-cleared");
+        await using var session = OpenSession(h);
+        await WaitLiveAsync(session);
+        var view = await session.GetMyDayAsync(CancellationToken.None);
+        var command = Remove(view, "pinned-due");
+        using var watch = new CommandOutcomeWatch(session, command.CommandId);
+
+        var unknown = await Assert.ThrowsExactlyAsync<HostUnavailableException>(
+            () => session.RemoveFromMyDayAsync(command, CancellationToken.None));
+        Assert.IsTrue(unknown.OutcomeUnknown);
+        var settled = new TaskCompletionSource<ReconciledCommand>(TaskCreationOptions.RunContinuationsAsynchronously);
+        watch.WhenSettled(settled.SetResult);
+        await host.DisposeAsync();
+
+        await using var restarted = StartHost(h, clock);
+        var result = await settled.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.AreEqual(command.CommandId, result.CommandId);
+        Assert.AreEqual(CommandStatus.Committed, result.Status);
     }
 
     [TestMethod]

@@ -428,6 +428,8 @@ public partial class MyDayViewModel : ObservableObject
             targets);
 
         string? error = null;
+        var watch = new Glasswork.Core.Host.CommandOutcomeWatch(host, command.CommandId);
+        var keepWatching = false;
         try
         {
             var outcome = await host.RemoveFromMyDayAsync(command, default);
@@ -444,9 +446,38 @@ public partial class MyDayViewModel : ObservableObject
                 error = $"Remove from My Day for \"{task.Title}\" was not applied. {detail} The view was refreshed.".Trim();
             }
         }
+        catch (Glasswork.Core.Host.HostUnavailableException ex) when (ex.OutcomeUnknown)
+        {
+            // The host may have committed this; never claim "not applied" before it settles.
+            error = $"Checking whether \"{task.Title}\" was removed from My Day…";
+            var title = task.Title;
+            keepWatching = true;
+            var inline = true;
+            watch.WhenSettled(settled =>
+            {
+                var applied = settled.Status is Glasswork.Core.Host.CommandStatus.Committed
+                    or Glasswork.Core.Host.CommandStatus.AlreadyDone;
+                var message = applied
+                    ? null
+                    : $"Remove from My Day for \"{title}\" was not applied. {settled.Message} The view was refreshed.".Trim();
+                if (inline)
+                {
+                    error = message;
+                    return;
+                }
+
+                ErrorMessage = message;
+                Refresh();
+            });
+            inline = false;
+        }
         catch (Exception ex) when (ex is Glasswork.Core.Host.HostUnavailableException or OperationCanceledException)
         {
             error = $"Remove from My Day for \"{task.Title}\" was not applied: {ex.Message}";
+        }
+        finally
+        {
+            if (!keepWatching) watch.Dispose();
         }
 
         ErrorMessage = error;

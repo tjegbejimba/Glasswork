@@ -60,6 +60,9 @@ internal sealed class MyDayRemoval
             var pending = journal.Intents.FirstOrDefault(i => i.CommandId == command.CommandId);
             if (pending is null)
             {
+                if (CorruptJournalCopies().FirstOrDefault() is { } aside)
+                    return new CommandOutcome(command.CommandId, CommandStatus.Failed, false, [],
+                        $"The My Day removal journal was corrupt and was set aside at {aside}. Nothing was changed; remove or restore that file, then try again.", null);
                 RecoverPendingUnsafe();
                 journal = ReadJournal();
                 if (command.ObservedDay != Today)
@@ -94,6 +97,9 @@ internal sealed class MyDayRemoval
             if (journal.Intents.Any(i => i.CommandId == commandId))
                 return new CommandOutcome(commandId, CommandStatus.Failed, false, [],
                     "The removal is not finished yet; it will be completed or reported as a conflict.", null);
+            if (CorruptJournalCopies().FirstOrDefault() is { } aside)
+                return new CommandOutcome(commandId, CommandStatus.Failed, false, [],
+                    $"The My Day removal journal was corrupt and was set aside at {aside}; this command's outcome cannot be determined.", null);
             return new CommandOutcome(commandId, CommandStatus.Unknown, false, [], null, null);
         }
     }
@@ -274,14 +280,22 @@ internal sealed class MyDayRemoval
         }
         catch (JsonException)
         {
+            // Never start over from an empty journal: pending intents and replay outcomes would
+            // be lost. Keep the bytes and refuse new removals until the copy is handled.
+            File.Move(_journalPath, $"{_journalPath}.corrupt-{DateTime.UtcNow:yyyyMMddHHmmssfff}");
             return new Journal();
         }
     }
 
+    private string[] CorruptJournalCopies() =>
+        Directory.Exists(Path.GetDirectoryName(_journalPath))
+            ? Directory.GetFiles(Path.GetDirectoryName(_journalPath)!, Path.GetFileName(_journalPath) + ".corrupt-*")
+            : [];
+
     private void WriteJournal(Journal journal)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(_journalPath)!);
-        var temp = _journalPath + ".tmp";
+        var temp = $"{_journalPath}.{Guid.NewGuid():N}.tmp";
         File.WriteAllText(temp, JsonSerializer.Serialize(journal, HostProtocol.Json), new UTF8Encoding(false));
         File.Move(temp, _journalPath, overwrite: true);
     }

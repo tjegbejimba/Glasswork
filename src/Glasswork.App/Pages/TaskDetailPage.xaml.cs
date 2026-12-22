@@ -1114,15 +1114,48 @@ public sealed partial class TaskDetailPage : Page
             $"native-{Guid.NewGuid():N}", taskId, Task.ResourceRevision ?? string.Empty, target);
 
         string? problem = null;
+        var watch = new Glasswork.Core.Host.CommandOutcomeWatch(host, command.CommandId);
+        var keepWatching = false;
         try
         {
             var outcome = await host.CompleteSubtaskAsync(command, default);
             if (outcome.Status is not (Glasswork.Core.Host.CommandStatus.Committed or Glasswork.Core.Host.CommandStatus.AlreadyDone))
                 problem = outcome.Message ?? "The Subtask was not completed. The Task changed; review it and try again.";
         }
+        catch (Glasswork.Core.Host.HostUnavailableException ex) when (ex.OutcomeUnknown)
+        {
+            // The host may have committed this; only its reconciled outcome says either way.
+            keepWatching = true;
+            ShowClipboardStatus(
+                "Checking Subtask completion…",
+                "Glasswork lost the connection while completing this Subtask. Checking whether it was applied.",
+                InfoBarSeverity.Informational);
+            watch.WhenSettled(settled => DispatcherQueue.TryEnqueue(() =>
+            {
+                if (settled.Status is not (Glasswork.Core.Host.CommandStatus.Committed or Glasswork.Core.Host.CommandStatus.AlreadyDone))
+                {
+                    ShowClipboardStatus(
+                        "Subtask not completed",
+                        settled.Message ?? "The Subtask was not completed. The Task changed; review it and try again.",
+                        InfoBarSeverity.Warning);
+                }
+                else
+                {
+                    ShowClipboardStatus("Subtask completed", "Glasswork confirmed the completion.", InfoBarSeverity.Success);
+                }
+
+                var settledTask = App.Vault.Load(taskId);
+                if (settledTask is not null && Task.Id == taskId) ApplyTask(settledTask);
+            }));
+            return;
+        }
         catch (Exception ex) when (ex is Glasswork.Core.Host.HostUnavailableException or OperationCanceledException)
         {
             problem = $"The Subtask was not completed: {ex.Message}";
+        }
+        finally
+        {
+            if (!keepWatching) watch.Dispose();
         }
 
         if (problem is not null)

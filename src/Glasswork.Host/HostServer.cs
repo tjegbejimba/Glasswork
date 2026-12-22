@@ -15,7 +15,8 @@ public sealed record HostServerOptions(
     TimeSpan IdleTimeout,
     TimeSpan RolloverPoll,
     TimeProvider Clock,
-    Action<string>? Checkpoint = null);
+    Action<string>? Checkpoint = null,
+    Action? OnClaimed = null);
 
 /// <summary>
 /// The shared local host (ADR 0029): one same-user process per Vault + UI state that composes
@@ -30,15 +31,16 @@ public sealed class HostServer : IAsyncDisposable
     private readonly object _clientLock = new();
     private readonly List<ClientConnection> _clients = [];
     private readonly CancellationTokenSource _stop = new();
-    private readonly VaultService _vault;
-    private readonly IndexService _index;
-    private readonly ITaskQuery _query;
-    private readonly FileWatcherService _vaultWatcher;
-    private readonly FileSystemWatcher _uiStateWatcher;
-    private readonly Debouncer _recompute;
-    private readonly MyDayRemoval _removal;
-    private readonly SubtaskCompletion _completion;
-    private readonly TaskDetailProjectionService _detail;
+    // Built by Initialize, only once this process owns the endpoint.
+    private VaultService _vault = null!;
+    private IndexService _index = null!;
+    private ITaskQuery _query = null!;
+    private FileWatcherService? _vaultWatcher;
+    private FileSystemWatcher? _uiStateWatcher;
+    private Debouncer? _recompute;
+    private MyDayRemoval _removal = null!;
+    private SubtaskCompletion _completion = null!;
+    private TaskDetailProjectionService _detail = null!;
     private MyDaySnapshot? _current;
     private string? _currentFingerprint;
     private long _revision;
@@ -48,13 +50,20 @@ public sealed class HostServer : IAsyncDisposable
     private readonly object _writeGate = new();
     private int _writesInFlight;
     private bool _draining;
+    private bool _shuttingDown;
+    private int _connections;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Task, byte> _handlers = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskFileChange> _pendingChanges = new();
 
     public HostServer(HostServerOptions options)
     {
         _options = options;
         _pipeName = new HostEndpoint(options.VaultRoot, options.UiStatePath).PipeName;
+    }
 
+    private void Initialize()
+    {
+        var options = _options;
         var paths = VaultPathResolver.Resolve(options.VaultRoot);
         Directory.CreateDirectory(paths.TaskDirectory);
         _vault = new VaultService(paths.TaskDirectory, new SelfWriteCoordinator(paths.TaskDirectory));
@@ -106,6 +115,8 @@ public sealed class HostServer : IAsyncDisposable
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
         var ct = linked.Token;
 
+        // Claim the endpoint before touching the Vault, the journal or the runtime registry, so a
+        // would-be duplicate host does none of that work.
         NamedPipeServerStream first;
         try { first = CreateServerPipe(firstInstance: true); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -113,9 +124,21 @@ public sealed class HostServer : IAsyncDisposable
             return false;
         }
 
-        Publish();
-        var housekeeping = HousekeepingAsync(linked, ct);
         var pipe = first;
+        Task housekeeping;
+        try
+        {
+            _options.OnClaimed?.Invoke();
+            Initialize();
+            Publish();
+            housekeeping = HousekeepingAsync(linked, ct);
+        }
+        catch
+        {
+            pipe.Dispose();
+            throw;
+        }
+
         try
         {
             while (!ct.IsCancellationRequested)
@@ -124,7 +147,10 @@ public sealed class HostServer : IAsyncDisposable
                 catch (OperationCanceledException) { pipe.Dispose(); break; }
                 var accepted = pipe;
                 pipe = CreateServerPipe(firstInstance: false);
-                _ = Task.Run(() => HandleClientAsync(accepted, ct), CancellationToken.None);
+                Interlocked.Increment(ref _connections);
+                var handler = Task.Run(() => HandleClientAsync(accepted, ct), CancellationToken.None);
+                _handlers[handler] = 0;
+                _ = handler.ContinueWith(t => _handlers.TryRemove(t, out _), TaskScheduler.Default);
             }
         }
         finally
@@ -132,6 +158,9 @@ public sealed class HostServer : IAsyncDisposable
             pipe.Dispose();
         }
         await housekeeping.ConfigureAwait(false);
+        // Accepted writes finish and their replies go out before the process may exit.
+        try { await Task.WhenAll(_handlers.Keys).WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false); }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException) { }
         return true;
     }
 
@@ -164,12 +193,26 @@ public sealed class HostServer : IAsyncDisposable
                 }
             }
 
-            if (ClientCount == 0 && Volatile.Read(ref _inFlight) == 0
-                && DateTime.UtcNow - _lastActivityUtc > _options.IdleTimeout)
+            if (TryBeginIdleShutdown())
             {
                 linked.Cancel();
                 return;
             }
+        }
+    }
+
+    // Decided under the write gate, so a write cannot be accepted between the check and the exit:
+    // later writes are refused (never accepted-then-dropped) and the client retries on a new host.
+    private bool TryBeginIdleShutdown()
+    {
+        lock (_writeGate)
+        {
+            if (_writesInFlight != 0 || ClientCount != 0 || Volatile.Read(ref _connections) != 0
+                || Volatile.Read(ref _inFlight) != 0
+                || DateTime.UtcNow - _lastActivityUtc <= _options.IdleTimeout)
+                return false;
+            _shuttingDown = true;
+            return true;
         }
     }
 
@@ -208,6 +251,7 @@ public sealed class HostServer : IAsyncDisposable
         {
             lock (_clientLock) _clients.Remove(client);
             client.Dispose();
+            Interlocked.Decrement(ref _connections);
             Touch();
         }
     }
@@ -232,7 +276,7 @@ public sealed class HostServer : IAsyncDisposable
         var isWrite = type is "removeFromMyDay" or "completeSubtask";
         if (isWrite && !TryBeginWrite())
         {
-            await client.SendAsync(Error(id, "The Glasswork host is draining for an update, so this change was not made. Try again once Glasswork has restarted."));
+            await client.SendAsync(Error(id, "The Glasswork host is draining or shutting down, so this change was not made. Try again in a moment."));
             return;
         }
 
@@ -369,7 +413,7 @@ public sealed class HostServer : IAsyncDisposable
     {
         lock (_writeGate)
         {
-            if (_draining) return false;
+            if (_draining || _shuttingDown) return false;
             _writesInFlight++;
             return true;
         }
@@ -540,9 +584,9 @@ public sealed class HostServer : IAsyncDisposable
     public ValueTask DisposeAsync()
     {
         _stop.Cancel();
-        _recompute.Dispose();
-        _vaultWatcher.Dispose();
-        _uiStateWatcher.Dispose();
+        _recompute?.Dispose();
+        _vaultWatcher?.Dispose();
+        _uiStateWatcher?.Dispose();
         return ValueTask.CompletedTask;
     }
 
