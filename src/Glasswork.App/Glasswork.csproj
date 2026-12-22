@@ -104,8 +104,16 @@
   <!-- Dev/verification builds carry the shared local host beside the app (ADR 0029). Packaged
        releases replace this with a self-contained publish (scripts\publish.ps1). -->
   <Target Name="BundleSharedHost" AfterTargets="Build">
+    <MSBuild Projects="..\Glasswork.Host\Glasswork.Host.csproj"
+             Targets="GetTargetPath"
+             Properties="Platform=AnyCPU">
+      <Output TaskParameter="TargetOutputs" PropertyName="_SharedHostTargetPath" />
+    </MSBuild>
+    <PropertyGroup>
+      <_SharedHostOutDir>$([System.IO.Path]::GetDirectoryName($(_SharedHostTargetPath)))</_SharedHostOutDir>
+    </PropertyGroup>
     <ItemGroup>
-      <_SharedHostFile Include="..\Glasswork.Host\bin\$(Configuration)\net10.0\**\*" />
+      <_SharedHostFile Include="$(_SharedHostOutDir)\**\*" />
     </ItemGroup>
     <Copy SourceFiles="@(_SharedHostFile)"
           DestinationFiles="@(_SharedHostFile->'$(OutDir)Host\%(RecursiveDir)%(Filename)%(Extension)')"
