@@ -52,6 +52,87 @@ public sealed class SharedHostUpdateHandoffTests
     private static string TaskFile(HostTestHarness h) => File.ReadAllText(Path.Combine(h.TodoPath, "task-a.md"));
 
     [TestMethod]
+    public async Task UncertainWrite_IsReconciledByItsOriginalCommandIdBeforeWritesResume()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("task-a", "Task A", myDay: h.D(0), body: Body);
+        var dying = StartHost(h, point =>
+        {
+            if (point == "subtask-committed") throw new HostInterruptedException(point);
+        });
+        await using var rex = await OpenLiveAsync(h, "rex");
+        var detail = await rex.GetTaskDetailAsync("task-a", CancellationToken.None);
+        var command = Complete(detail, "First step", "cmd-original");
+        var reconciled = new ConcurrentQueue<(ReconciledCommand Result, HostConnectionState State)>();
+        rex.CommandReconciled += (_, r) => reconciled.Enqueue((r, rex.State));
+
+        await Assert.ThrowsExactlyAsync<HostUnavailableException>(
+            () => rex.CompleteSubtaskAsync(command, CancellationToken.None));
+        await dying.DisposeAsync();
+        var committed = TaskFile(h);
+        StringAssert.Contains(committed, "[x] First step");
+
+        await using var replacement = StartHost(h);
+
+        Assert.IsTrue(await HostTestHarness.WaitUntilAsync(() => rex.State == HostConnectionState.Live));
+        Assert.AreEqual(1, reconciled.Count);
+        Assert.IsTrue(reconciled.TryPeek(out var first));
+        Assert.AreEqual("cmd-original", first.Result.CommandId);
+        Assert.AreEqual(CommandStatus.Committed, first.Result.Status);
+        Assert.IsTrue(first.Result.Replayed);
+        Assert.AreNotEqual(HostConnectionState.Live, first.State, "Reconciliation must finish before writes are re-enabled.");
+        Assert.AreEqual(committed, TaskFile(h), "Reconciling must not repeat the write.");
+    }
+
+    [TestMethod]
+    [DataRow(1, "client")]
+    [DataRow(-1, "host")]
+    public async Task IncompatibleVersions_KeepWritesDisabledAndNameWhichSideToUpdate(int delta, string who)
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("task-a", "Task A", myDay: h.D(0), body: Body);
+        await using var host = StartHost(h);
+        await using var session = new PipeHostClient(h.Endpoint, new NeverLauncher(), TimeSpan.FromSeconds(5))
+            .Open(new HostClientInfo("native", "test") { ProtocolMajor = HostProtocol.Major + delta });
+        Assert.IsTrue(await HostTestHarness.WaitUntilAsync(() => session.State == HostConnectionState.Incompatible));
+        StringAssert.Contains(session.IncompatibleReason!, "Update or restart");
+        StringAssert.Contains(session.IncompatibleReason!, who, StringComparison.OrdinalIgnoreCase);
+
+        var target = new SubtaskTarget(0, "First step", 1, "todo", false);
+        var ex = await Assert.ThrowsExactlyAsync<HostUnavailableException>(() => session.CompleteSubtaskAsync(
+            new CompleteSubtaskCommand("c1", "task-a", "rev", target), CancellationToken.None));
+        StringAssert.Contains(ex.Message, "Update or restart");
+        StringAssert.DoesNotMatch(TaskFile(h), new System.Text.RegularExpressions.Regex(@"\[x\]"));
+    }
+
+    [TestMethod]
+    public async Task AnIncompatibleClient_IsRefusedWritesByTheHostItself()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("task-a", "Task A", myDay: h.D(0), body: Body);
+        await using var host = StartHost(h);
+        await using var rex = await OpenLiveAsync(h, "rex");
+        var detail = await rex.GetTaskDetailAsync("task-a", CancellationToken.None);
+        var command = Complete(detail, "First step");
+
+        await using var pipe = new System.IO.Pipes.NamedPipeClientStream(".", h.Endpoint.PipeName, System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
+        await pipe.ConnectAsync(5000);
+        using var reader = new StreamReader(pipe);
+        await using var writer = new StreamWriter(pipe, new System.Text.UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
+        await writer.WriteLineAsync($$"""{"id":1,"type":"hello","role":"old","protocolMajor":{{HostProtocol.Major + 1}}}""");
+        var hello = await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsNotNull(hello);
+        var args = System.Text.Json.Nodes.JsonNode.Parse(
+            System.Text.Json.JsonSerializer.Serialize(new { command }, HostProtocol.Json))!;
+        await writer.WriteLineAsync($$"""{"id":2,"type":"completeSubtask","command":{{args["command"]!.ToJsonString()}}}""");
+
+        var reply = await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        StringAssert.Contains(reply!, "\"ok\":false");
+        StringAssert.DoesNotMatch(TaskFile(h), new System.Text.RegularExpressions.Regex(@"\[x\]"));
+    }
+
+    [TestMethod]
     public async Task Drain_PausesWritesFinishesAcceptedOnesAndLetsTheHostExit()
     {
         await using var h = new HostTestHarness();
