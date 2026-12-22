@@ -188,6 +188,8 @@ jobs:
             --output artifacts\publish `
             --nologo `
             --verbosity minimal
+          . .\scripts\Publish-SharedHost.ps1
+          Publish-GlassworkSharedHost -RepoRoot $PWD.Path -PublishDirectory artifacts\publish
           $canvasBundle = "artifacts\publish\CopilotExtensions\glasswork-task-viewer"
           $canvasHostVersion = $env:RELEASE_VERSION
           New-Item -ItemType Directory -Force -Path "$canvasBundle\host\$canvasHostVersion" | Out-Null

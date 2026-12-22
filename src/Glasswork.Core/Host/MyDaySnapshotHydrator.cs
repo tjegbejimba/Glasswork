@@ -37,7 +37,7 @@ public static class MyDaySnapshotHydrator
         var promoted = task.TodaysSubtasks?
             .Select(sub => (Sub: sub, Index: IndexOfReference(task.Subtasks, sub)))
             .Where(pair => pair.Index >= 0)
-            .Select(pair => new MyDaySubtask(pair.Index, pair.Sub.Text, pair.Sub.IsCompleted, pair.Sub.Status))
+            .Select(pair => new MyDaySubtask(pair.Index, pair.Sub.Text, pair.Sub.IsCompleted, pair.Sub.Status ?? ""))
             .ToList();
         return new MyDayRow(
             task.Id,

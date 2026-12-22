@@ -18,6 +18,11 @@ Describe "New-ReleasePackage" {
         Set-Content -Path (Join-Path $mcpUpdaterDirectory "install-mcp.ps1") -Value "wrapper"
         Set-Content -Path (Join-Path $mcpUpdaterDirectory "Install-McpTool.ps1") -Value "installer"
         Set-Content -Path (Join-Path $mcpUpdaterDirectory "Validate-McpReleasePublication.ps1") -Value "validation"
+        New-Item -ItemType Directory -Path (Join-Path $publishDirectory "Host"), (Join-Path $publishDirectory "RexAdapter") | Out-Null
+        Set-Content -Path (Join-Path $publishDirectory "Host\Glasswork.Host.exe") -Value "host binary"
+        foreach ($adapterFile in "block.lua", "bridge.lua", "README.md") {
+            Set-Content -Path (Join-Path $publishDirectory "RexAdapter\$adapterFile") -Value "adapter"
+        }
 
         $result = New-ReleasePackage `
             -PublishDirectory $publishDirectory `
@@ -41,6 +46,9 @@ Describe "New-ReleasePackage" {
             $entries | Should -Contain "McpUpdater/install-mcp.ps1"
             $entries | Should -Contain "McpUpdater/Install-McpTool.ps1"
             $entries | Should -Contain "McpUpdater/Validate-McpReleasePublication.ps1"
+            $entries | Should -Contain "Host/Glasswork.Host.exe"
+            $entries | Should -Contain "RexAdapter/block.lua"
+            $entries | Should -Contain "RexAdapter/bridge.lua"
         }
         finally {
             $archive.Dispose()
@@ -74,5 +82,60 @@ Describe "New-ReleasePackage" {
                 -PublishDirectory $publishDirectory `
                 -OutputDirectory (Join-Path $TestDrive "release-missing-mcp-updater")
         } | Should -Throw "*McpUpdater*"
+    }
+
+    It "Rejects a publish output without the bundled shared host" {
+        $publishDirectory = Join-Path $TestDrive "publish-missing-host"
+        New-Item -ItemType Directory -Path (Join-Path $publishDirectory "Updater"), (Join-Path $publishDirectory "McpUpdater"), (Join-Path $publishDirectory "RexAdapter") | Out-Null
+        Set-Content -Path (Join-Path $publishDirectory "Glasswork.exe") -Value "release binary"
+        foreach ($file in "Updater\release-update.ps1", "Updater\Invoke-ReleaseUpdate.ps1", "Updater\Show-UpdateProgress.ps1", "Updater\Install-CanvasExtension.ps1", "McpUpdater\install-mcp.ps1", "McpUpdater\Install-McpTool.ps1", "McpUpdater\Validate-McpReleasePublication.ps1", "RexAdapter\block.lua", "RexAdapter\bridge.lua", "RexAdapter\README.md") {
+            Set-Content -Path (Join-Path $publishDirectory $file) -Value "x"
+        }
+
+        {
+            New-ReleasePackage `
+                -PublishDirectory $publishDirectory `
+                -OutputDirectory (Join-Path $TestDrive "release-missing-host")
+        } | Should -Throw "*Host*"
+    }
+}
+
+Describe "Add-GlassworkRexAdapter" {
+    BeforeAll {
+        $scriptRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+        . (Join-Path $scriptRoot "scripts\Publish-SharedHost.ps1")
+    }
+
+    It "bundles the opt-in adapter files without touching the user's Rex config" {
+        $repoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+        $rexConfigDirectory = Join-Path $TestDrive "appdata\rex"
+        New-Item -ItemType Directory -Path $rexConfigDirectory | Out-Null
+        $rexConfig = Join-Path $rexConfigDirectory "init.lua"
+        Set-Content -Path $rexConfig -Value "-- user config"
+        $before = (Get-FileHash $rexConfig -Algorithm SHA256).Hash
+        $publishDirectory = Join-Path $TestDrive "publish"
+        New-Item -ItemType Directory -Path $publishDirectory | Out-Null
+
+        $previous = $env:APPDATA
+        $env:APPDATA = Join-Path $TestDrive "appdata"
+        try {
+            Add-GlassworkRexAdapter -RepoRoot $repoRoot -PublishDirectory $publishDirectory
+        }
+        finally {
+            $env:APPDATA = $previous
+        }
+
+        foreach ($file in "block.lua", "bridge.lua", "README.md") {
+            Test-Path (Join-Path $publishDirectory "RexAdapter\$file") | Should -BeTrue
+        }
+        (Get-FileHash $rexConfig -Algorithm SHA256).Hash | Should -Be $before
+        Get-ChildItem $rexConfigDirectory | Should -HaveCount 1
+    }
+
+    It "never writes the Rex config from any packaging script" {
+        $scriptRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+        foreach ($script in "publish.ps1", "Publish-SharedHost.ps1", "New-ReleasePackage.ps1") {
+            Get-Content (Join-Path $scriptRoot "scripts\$script") -Raw | Should -Not -Match "init\.lua|\\rex\\"
+        }
     }
 }

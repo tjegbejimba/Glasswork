@@ -17,7 +17,11 @@ function New-ReleasePackage {
         "Updater\Install-CanvasExtension.ps1",
         "McpUpdater\install-mcp.ps1",
         "McpUpdater\Install-McpTool.ps1",
-        "McpUpdater\Validate-McpReleasePublication.ps1"
+        "McpUpdater\Validate-McpReleasePublication.ps1",
+        "Host\Glasswork.Host.exe",
+        "RexAdapter\block.lua",
+        "RexAdapter\bridge.lua",
+        "RexAdapter\README.md"
     )
     foreach ($requiredFile in $requiredFiles) {
         if (!(Test-Path (Join-Path $PublishDirectory $requiredFile))) {

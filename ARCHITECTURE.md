@@ -399,6 +399,24 @@ sessions already using an older build. See ADR 0024.
   by running MCP processes. Existing sessions finish on their original build;
   new sessions resolve the updated command.
 
+### 11. Shared Host
+
+Serves one canonical My Day to native Glasswork and Rex from a single process
+per Vault + UI State pair. See ADR 0029.
+
+- **Owns**: the `Glasswork.Host` process (on-demand, same-user, single instance
+  via a first-instance named pipe, exits after the last client), the My Day
+  snapshot and its revisions, the host protocol/handshake (`Glasswork.Core.Host`:
+  `IGlassworkHostClient`, `IHostSession`, `PipeHostClient`), the `bridge` stdio
+  proxy, and the opt-in `RexAdapter\` files.
+- **Speaks to**: Vault Sync and Index (watches and reads Task files), UI State
+  (dismissals), and Presentation (native My Day consumes it via `App.Host`).
+- **Does not own**: Task prose, UI State storage, or Rex configuration. This
+  slice is read-only; dismissal sync, Task Detail and completion are later slices.
+- **Boundary rule**: native My Day never falls back to reading files directly
+  when the host is unavailable; it shows the session state instead. Mutations
+  still happen in the native process until the later slices route them here.
+
 ## Cross-cutting
 
 - **Service locator pattern** — `App.Vault`, `App.Tasks`, `App.Index`,

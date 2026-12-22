@@ -16,6 +16,11 @@ BeforeAll {
         Set-Content -Path (Join-Path $mcpUpdaterDirectory "install-mcp.ps1") -Value "wrapper"
         Set-Content -Path (Join-Path $mcpUpdaterDirectory "Install-McpTool.ps1") -Value "installer"
         Set-Content -Path (Join-Path $mcpUpdaterDirectory "Validate-McpReleasePublication.ps1") -Value "validation"
+        New-Item -ItemType Directory -Path (Join-Path $PublishDirectory "Host"), (Join-Path $PublishDirectory "RexAdapter") | Out-Null
+        Set-Content -Path (Join-Path $PublishDirectory "Host\Glasswork.Host.exe") -Value "host"
+        foreach ($adapterFile in "block.lua", "bridge.lua", "README.md") {
+            Set-Content -Path (Join-Path $PublishDirectory "RexAdapter\$adapterFile") -Value "adapter"
+        }
         New-ReleasePackage `
             -PublishDirectory $PublishDirectory `
             -OutputDirectory $OutputDirectory
