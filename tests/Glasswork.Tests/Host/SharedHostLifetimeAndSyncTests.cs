@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Glasswork.Core.Host;
 using Glasswork.Core.Services;
 using Glasswork.Host;
+using Glasswork.ViewModels;
 
 namespace Glasswork.Tests.Host;
 
@@ -214,4 +215,46 @@ public sealed class SharedHostLifetimeAndSyncTests
         Assert.AreEqual(HostConnectionState.Incompatible, future.State);
         await future.DisposeAsync();
     }
-}
+
+    private static MyDayViewModel NativeViewModel(HostTestHarness h, IMyDaySnapshotSource source)
+    {
+        var vault = new VaultService(h.TodoPath);
+        var index = new IndexService(vault);
+        index.EnsureLoaded();
+        return new MyDayViewModel(vault, new TaskService(vault, index), index, null, null, null, source);
+    }
+
+    [TestMethod]
+    public async Task NativeMyDay_ReadsRowsThroughTheHostWithoutBlockingTheCaller()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("pinned", "Pinned", myDay: h.D(0));
+        h.WriteTask("dismissed", "Dismissed", myDay: h.D(0));
+        h.SetDismissed("dismissed", h.Today);
+        var session = h.Open("native");
+        var vm = NativeViewModel(h, session);
+
+        var stopwatch = Stopwatch.StartNew();
+        vm.Refresh();
+        Assert.IsTrue(stopwatch.ElapsedMilliseconds < 500, "Refresh must not block on the host.");
+
+        Assert.IsTrue(await HostTestHarness.WaitUntilAsync(() => vm.TodayTasks.Count == 1));
+        Assert.AreEqual("pinned", vm.TodayTasks[0].Id);
+        h.TrackHost(session);
+    }
+
+    [TestMethod]
+    public async Task NativeMyDay_WithADeadHostShowsAnErrorInsteadOfReadingFilesDirectly()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("pinned", "Pinned", myDay: h.D(0));
+        var session = new PipeHostClient(h.Endpoint, new NeverLauncher(), TimeSpan.FromMilliseconds(400))
+            .Open(new HostClientInfo("native", "test"));
+        var vm = NativeViewModel(h, session);
+
+        vm.Refresh();
+
+        Assert.IsTrue(await HostTestHarness.WaitUntilAsync(() => vm.ErrorMessage is not null));
+        Assert.AreEqual(0, vm.TodayTasks.Count);
+        await session.DisposeAsync();
+    }}
