@@ -44,7 +44,8 @@ public sealed partial class MyDayPage : Page
             App.Index,
             App.UiState,
             App.TaskQuery,
-            App.Performance);
+            App.Performance,
+            App.Host);
         InitializeComponent();
 
         // Snapshot TodayList's scroll position before VM.Refresh() destroys it, then
@@ -125,11 +126,24 @@ public sealed partial class MyDayPage : Page
         }
 
         App.Index.Changed += OnIndexChanged;
+        if (App.Host is { } host) host.Changed += OnHostChanged;
+        _subscribedHost = App.Host;
+    }
+
+    private Glasswork.Core.Host.IHostSession? _subscribedHost;
+
+    // The host pushes whenever the canonical My Day changes (another client, an agent, a
+    // dismissal, a new local day) so the page updates without the user doing anything.
+    private void OnHostChanged(object? sender, Glasswork.Core.Host.MyDaySnapshot snapshot)
+    {
+        DispatcherQueue.TryEnqueue(Refresh);
     }
 
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
         base.OnNavigatedFrom(e);
+        if (_subscribedHost is not null) _subscribedHost.Changed -= OnHostChanged;
+        _subscribedHost = null;
         App.Updater.ResultChanged -= OnUpdaterResultChanged;
         App.SupplementalInitializationChanged -= OnSupplementalInitializationChanged;
         App.Index.Changed -= OnIndexChanged;

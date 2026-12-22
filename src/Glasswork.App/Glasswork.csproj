@@ -19,6 +19,7 @@
     <AssemblyVersion>1.5.6.0</AssemblyVersion>
     <FileVersion>1.5.6.0</FileVersion>
     <InformationalVersion>1.5.6</InformationalVersion>
+    <ValidateExecutableReferencesMatchSelfContained>false</ValidateExecutableReferencesMatchSelfContained>
   </PropertyGroup>
 
   <ItemGroup>
@@ -95,7 +96,21 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Glasswork.Core\Glasswork.Core.csproj" />
+    <ProjectReference Include="..\Glasswork.Host\Glasswork.Host.csproj"
+                      ReferenceOutputAssembly="false"
+                      SetPlatform="Platform=AnyCPU" />
   </ItemGroup>
+
+  <!-- Dev/verification builds carry the shared local host beside the app (ADR 0029). Packaged
+       releases replace this with a self-contained publish (scripts\publish.ps1). -->
+  <Target Name="BundleSharedHost" AfterTargets="Build">
+    <ItemGroup>
+      <_SharedHostFile Include="..\Glasswork.Host\bin\$(Configuration)\net10.0\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_SharedHostFile)"
+          DestinationFiles="@(_SharedHostFile->'$(OutDir)Host\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+  </Target>
 
   <!--
     Defining the "HasPackageAndPublishMenuAddedByProject" property here allows the Solution
