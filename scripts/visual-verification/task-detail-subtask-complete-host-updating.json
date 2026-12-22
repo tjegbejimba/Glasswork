@@ -1,0 +1,31 @@
+{
+  "name": "Task Detail refuses a Subtask check, with no direct file write, while the shared host is unavailable for an update",
+  "startUri": "glasswork://backlog",
+  "tasks": [
+    {
+      "id": "vv-complete-subtask-updating",
+      "title": "Complete a Subtask during an update",
+      "description": "With an update lock held no host can start, so checking a Subtask must be refused with a clear message and leave the Subtask open.",
+      "status": "in_progress",
+      "priority": "high",
+      "subtasks": [
+        { "text": "Step to complete", "status": "todo" },
+        { "text": "Step to leave open", "status": "todo" }
+      ]
+    }
+  ],
+  "actions": [
+    { "type": "select", "automationId": "NavBacklog", "timeoutMilliseconds": 10000 },
+    { "type": "wait-for", "name": "Complete a Subtask during an update", "timeoutMilliseconds": 10000 },
+    { "type": "invoke", "name": "Complete a Subtask during an update", "timeoutMilliseconds": 10000 },
+    { "type": "wait-for", "name": "Step to complete", "timeoutMilliseconds": 10000 },
+    { "type": "delay", "timeoutMilliseconds": 2000 },
+    { "type": "focus", "name": "Toggle done", "timeoutMilliseconds": 10000 },
+    { "type": "press-key", "value": "Space" },
+    { "type": "wait-for", "automationId": "TaskClipboardFeedback", "timeoutMilliseconds": 15000 },
+    { "type": "assert-not-present", "name": "Completed (1)" }
+  ],
+  "captures": [
+    { "name": "task-detail-subtask-complete-host-updating", "waitMilliseconds": 800 }
+  ]
+}

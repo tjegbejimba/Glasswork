@@ -1064,9 +1064,29 @@ public sealed partial class TaskDetailPage : Page
             // attached (ADR 0029): it carries the revision this page was loaded at and the
             // Subtask's exact identity, never a title-only toggle. Unchecking and the
             // host-less path keep the existing behavior.
-            if (cb.IsChecked == true && App.Host is { State: Glasswork.Core.Host.HostConnectionState.Live } host)
+            if (cb.IsChecked == true && App.Host is { } host)
             {
-                _ = CompleteSubtaskViaHostAsync(host, sub);
+                if (host.State == Glasswork.Core.Host.HostConnectionState.Live)
+                {
+                    _ = CompleteSubtaskViaHostAsync(host, sub);
+                    return;
+                }
+
+                // Never fall back to a direct file write while the host is unreachable, updating
+                // or incompatible: that would bypass the guarded command. Leave the page as it
+                // is so unsaved drafts survive, and say why the check did not take.
+                cb.IsChecked = false;
+                ShowClipboardStatus(
+                    "Subtask not completed",
+                    host.State switch
+                    {
+                        Glasswork.Core.Host.HostConnectionState.Updating =>
+                            "Glasswork is updating. Try again once it has restarted.",
+                        Glasswork.Core.Host.HostConnectionState.Incompatible =>
+                            host.IncompatibleReason ?? "Update or restart Glasswork.",
+                        _ => "The Glasswork host is not connected. Your Subtask was left unchecked; it reconnects automatically.",
+                    },
+                    InfoBarSeverity.Warning);
                 return;
             }
 
