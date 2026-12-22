@@ -47,8 +47,8 @@ native operations, the [CLI](0028-cli-workflow-guidance.md) and
 The host enforces only preconditions (Resource Revision, exact Subtask
 identity, mutation ID); it does not model approval. In practice a Copilot
 approval for "complete this Subtask" carries over to a retry only when a
-fresh read of the Task shows the same revision-or-identical Subtask, still
-unique by title, and still open. A stale, moved, duplicated or missing target
+fresh read of the Task shows that exact Subtask still present, unique by
+title, and still open. A stale, moved, duplicated or missing target
 needs a new approval.
 
 ## Consequences

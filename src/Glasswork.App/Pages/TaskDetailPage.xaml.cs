@@ -1060,6 +1060,16 @@ public sealed partial class TaskDetailPage : Page
         if (_isLoading) return;
         if (sender is CheckBox cb && cb.DataContext is SubTask sub)
         {
+            // Checking a Subtask is a guarded "complete" through the shared host when it is
+            // attached (ADR 0029): it carries the revision this page was loaded at and the
+            // Subtask's exact identity, never a title-only toggle. Unchecking and the
+            // host-less path keep the existing behavior.
+            if (cb.IsChecked == true && App.Host is { State: Glasswork.Core.Host.HostConnectionState.Live } host)
+            {
+                _ = CompleteSubtaskViaHostAsync(host, sub);
+                return;
+            }
+
             App.Vault.UpdateSubtaskCheckbox(Task.Id, sub.Text, cb.IsChecked == true);
             // Re-partition Active vs Completed on next frame so the toggled row
             // moves to the right list without requiring navigation.
@@ -1069,6 +1079,37 @@ public sealed partial class TaskDetailPage : Page
                 if (refreshed is not null) ApplyTask(refreshed);
             });
         }
+    }
+
+    private async System.Threading.Tasks.Task CompleteSubtaskViaHostAsync(Glasswork.Core.Host.IHostSession host, SubTask sub)
+    {
+        var taskId = Task.Id;
+        var target = new Glasswork.Core.Host.SubtaskTarget(
+            Task.Subtasks.IndexOf(sub),
+            sub.Text,
+            Task.Subtasks.Count(s => s.Text == sub.Text),
+            sub.Status ?? string.Empty,
+            sub.IsCompleted);
+        var command = new Glasswork.Core.Host.CompleteSubtaskCommand(
+            $"native-{Guid.NewGuid():N}", taskId, Task.ResourceRevision ?? string.Empty, target);
+
+        string? problem = null;
+        try
+        {
+            var outcome = await host.CompleteSubtaskAsync(command, default);
+            if (outcome.Status is not (Glasswork.Core.Host.CommandStatus.Committed or Glasswork.Core.Host.CommandStatus.AlreadyDone))
+                problem = outcome.Message ?? "The Subtask was not completed. The Task changed; review it and try again.";
+        }
+        catch (Exception ex) when (ex is Glasswork.Core.Host.HostUnavailableException or OperationCanceledException)
+        {
+            problem = $"The Subtask was not completed: {ex.Message}";
+        }
+
+        if (problem is not null)
+            ShowClipboardStatus("Subtask not completed", problem, InfoBarSeverity.Warning);
+
+        var refreshed = App.Vault.Load(taskId);
+        if (refreshed is not null && Task.Id == taskId) ApplyTask(refreshed);
     }
 
     private void AddSubtaskBox_KeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
