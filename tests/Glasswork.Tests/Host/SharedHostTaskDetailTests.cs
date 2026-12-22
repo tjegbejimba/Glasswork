@@ -16,6 +16,64 @@ public sealed class SharedHostTaskDetailTests
     }
 
     [TestMethod]
+    public async Task RexBridge_OpenDetail_StreamsTheTaskDetailAndFollowsItAfterItLeavesMyDay()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("due-only", "Due today", due: h.D(0), body: Body);
+        var start = new System.Diagnostics.ProcessStartInfo(
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "dotnet", "dotnet.exe"))
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            WorkingDirectory = h.Root,
+        };
+        foreach (var a in new[] { HostTestHarness.HostDllPath(), "bridge", "--vault", h.VaultRoot, "--ui-state-path", h.UiStatePath, "--idle-timeout-ms", "1500" })
+            start.ArgumentList.Add(a);
+        using var bridge = System.Diagnostics.Process.Start(start)!;
+        try
+        {
+            async Task<System.Text.Json.JsonElement> NextAsync(Func<System.Text.Json.JsonElement, bool> match)
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                while (true)
+                {
+                    var line = await bridge.StandardOutput.ReadLineAsync(cts.Token) ?? throw new AssertFailedException("Bridge closed.");
+                    var doc = System.Text.Json.JsonDocument.Parse(line).RootElement.Clone();
+                    if (match(doc)) return doc;
+                }
+            }
+
+            var snapshot = (await NextAsync(d => d.GetProperty("type").GetString() == "snapshot")).GetProperty("snapshot");
+            await bridge.StandardInput.WriteLineAsync("""{"type":"openDetail","taskId":"due-only"}""");
+
+            var opened = (await NextAsync(d => d.GetProperty("type").GetString() == "detail")).GetProperty("detail");
+            Assert.AreEqual("Readable", opened.GetProperty("availability").GetString());
+            Assert.IsTrue(opened.GetProperty("inMyDay").GetBoolean());
+            Assert.AreEqual("Open step", opened.GetProperty("projection").GetProperty("activeSubtasks")[0].GetProperty("text").GetString());
+
+            await bridge.StandardInput.WriteLineAsync(System.Text.Json.JsonSerializer.Serialize(new
+            {
+                type = "remove",
+                commandId = "rex-2",
+                observedDay = snapshot.GetProperty("localDay").GetString(),
+                targets = new[] { new { taskId = "due-only", observedRevision = opened.GetProperty("resourceRevision").GetString() } },
+            }));
+
+            var left = (await NextAsync(d => d.GetProperty("type").GetString() == "detail"
+                && !d.GetProperty("detail").GetProperty("inMyDay").GetBoolean())).GetProperty("detail");
+            Assert.AreEqual("due-only", left.GetProperty("taskId").GetString());
+            Assert.AreEqual("Readable", left.GetProperty("availability").GetString());
+        }
+        finally
+        {
+            try { bridge.StandardInput.Close(); } catch (IOException) { }
+            if (!bridge.WaitForExit(5000)) bridge.Kill(entireProcessTree: true);
+        }
+    }
+
+    [TestMethod]
     public async Task OpenTaskDetail_ReturnsTheSharedProjectionWithIdentityHierarchyAndSubtaskState()
     {
         await using var h = new HostTestHarness();

@@ -73,32 +73,52 @@ static async Task<int> RunBridgeAsync(string vault, string uiState, int idleTime
     session.StateChanged += (_, state) => Emit(new { type = "state", state = state.ToString(), reason = session.IncompatibleReason });
     Emit(new { type = "state", state = session.State.ToString(), reason = session.IncompatibleReason });
 
-    // Rex cannot hold a pipe, so its write gesture is one JSON line:
-    // {"type":"remove","commandId":...,"observedDay":...,"targets":[{"taskId":...,"observedRevision":...}]}.
-    // The reply is an "outcome" line; a disconnected host is reported as a failed outcome, never queued.
+    session.TaskDetailChanged += (_, detail) => Emit(new { type = "detail", detail });
+
+    // Rex cannot hold a pipe, so its gestures are JSON lines on stdin:
+    //   {"type":"remove","commandId":...,"observedDay":...,"targets":[{"taskId":...,"observedRevision":...}]}
+    //   {"type":"openDetail","taskId":...}  /  {"type":"closeDetail","taskId":...}
+    // Replies are "outcome" and "detail" lines (a detail keeps streaming until closed). A
+    // disconnected host is reported as a failed outcome or a "detailError", never queued.
     while (await Console.In.ReadLineAsync() is { } input)
     {
-        RemoveFromMyDayCommand? command;
-        try
-        {
-            var node = JsonNode.Parse(input);
-            if (node?["type"]?.GetValue<string>() != "remove") continue;
-            command = node.Deserialize<RemoveFromMyDayCommand>(HostProtocol.Json);
-        }
-        catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)
-        {
-            continue;
-        }
+        JsonNode? node;
+        try { node = JsonNode.Parse(input); }
+        catch (JsonException) { continue; }
 
-        if (command is null) continue;
-        try
+        switch (node?["type"]?.GetValue<string>())
         {
-            var outcome = await session.RemoveFromMyDayAsync(command, CancellationToken.None);
-            Emit(new { type = "outcome", outcome });
-        }
-        catch (HostUnavailableException ex)
-        {
-            Emit(new { type = "outcome", outcome = new { commandId = command.CommandId, status = "Failed", message = ex.Message } });
+            case "remove":
+            {
+                RemoveFromMyDayCommand? command;
+                try { command = node.Deserialize<RemoveFromMyDayCommand>(HostProtocol.Json); }
+                catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException) { continue; }
+                if (command is null) continue;
+                try
+                {
+                    var outcome = await session.RemoveFromMyDayAsync(command, CancellationToken.None);
+                    Emit(new { type = "outcome", outcome });
+                }
+                catch (HostUnavailableException ex)
+                {
+                    Emit(new { type = "outcome", outcome = new { commandId = command.CommandId, status = "Failed", message = ex.Message } });
+                }
+                break;
+            }
+            case "openDetail" when node["taskId"]?.GetValue<string>() is { Length: > 0 } taskId:
+                try
+                {
+                    var detail = await session.OpenTaskDetailAsync(taskId, CancellationToken.None);
+                    Emit(new { type = "detail", detail });
+                }
+                catch (HostUnavailableException ex)
+                {
+                    Emit(new { type = "detailError", taskId, message = ex.Message });
+                }
+                break;
+            case "closeDetail" when node["taskId"]?.GetValue<string>() is { Length: > 0 } taskId:
+                await session.CloseTaskDetailAsync(taskId, CancellationToken.None);
+                break;
         }
     }
 
