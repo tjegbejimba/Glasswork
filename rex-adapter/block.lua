@@ -63,22 +63,22 @@ local function partition(subtasks)
   return active, done, dropped
 end
 local function detail_lines(state)
-  local lines = {}
+  local lines, targets = {}, {}
   local detail = state.detail
   if state.status ~= "Live" then
     lines[#lines + 1] = "(" .. state.status .. " - read-only)"
   end
   if state.detail_error then
     lines[#lines + 1] = "Cannot read this Task: " .. state.detail_error .. " (read-only)"
-    return lines
+    return lines, {}
   end
   if not detail then
     lines[#lines + 1] = "Loading..."
-    return lines
+    return lines, {}
   end
   if detail.availability ~= "Readable" then
     lines[#lines + 1] = (detail.message or "This Task cannot be read.") .. " (read-only)"
-    return lines
+    return lines, {}
   end
   local p = detail.projection or {}
   if not detail.inMyDay then lines[#lines + 1] = "Not in My Day" end
@@ -90,15 +90,18 @@ local function detail_lines(state)
     lines[#lines + 1] = ""
     for line in (p.description .. "\n"):gmatch("(.-)\r?\n") do lines[#lines + 1] = line end
   end
-  subtask_lines(lines, "Subtasks", p.activeSubtasks, "[ ]")
-  subtask_lines(lines, "Completed", p.completedSubtasks, "[x]")
+  -- Rows come from the host's targets (index, title count, status at this revision) because
+  -- projection items carry no index; the cursor line is then exactly what gets sent.
+  local active, done = partition(detail.subtasks)
+  subtask_lines(lines, targets, "Subtasks", active, "[ ]")
+  subtask_lines(lines, targets, "Completed", done, "[x]")
   local children = p.directChildren
   if children and #children > 0 then
     lines[#lines + 1] = ""
     lines[#lines + 1] = "Children"
     for _, child in ipairs(children) do lines[#lines + 1] = "  " .. child.title end
   end
-  return lines
+  return lines, targets
 end
 
 local function new_command_id()
@@ -254,6 +257,8 @@ rex.block_type{
     escape = back_key,
     backspace = back_key,
     left = back_key,
+    x = complete_key,
+    space = complete_key,
   },
   methods = {
     apply = {
