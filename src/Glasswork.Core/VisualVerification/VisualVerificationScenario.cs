@@ -29,6 +29,7 @@ public sealed partial class VisualVerificationScenario
     public bool HoldSupplemental { get; init; }
     public int FailStartupAttempts { get; init; }
     public string? UpdateInstallState { get; init; }
+    public bool HoldUpdateLock { get; init; }
     public string Theme { get; init; } = "system";
     public int? WindowWidth { get; init; }
     public int? WindowHeight { get; init; }

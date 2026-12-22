@@ -1,6 +1,7 @@
 {
   "name": "Task Detail refuses a Subtask check, with no direct file write, while the shared host is unavailable for an update",
   "startUri": "glasswork://backlog",
+  "holdUpdateLock": true,
   "tasks": [
     {
       "id": "vv-complete-subtask-updating",

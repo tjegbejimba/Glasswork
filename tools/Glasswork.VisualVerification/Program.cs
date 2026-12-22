@@ -299,12 +299,21 @@ internal static partial class VisualVerificationRunner
         File.WriteAllText(uiStatePath, JsonSerializer.Serialize(initialUiState));
 
         var instanceKey = "visual-" + Guid.NewGuid().ToString("N");
+        var hostRuntimePath = Path.Combine(workDir, "host-runtime");
+        Directory.CreateDirectory(hostRuntimePath);
+        if (scenario.HoldUpdateLock)
+        {
+            File.WriteAllText(
+                Path.Combine(hostRuntimePath, Glasswork.Core.Host.HostRuntimeDirectory.UpdateLockFileName),
+                string.Empty);
+        }
         using var process = LaunchApp(
             appExe,
             scenario.StartUri,
             scenario.StartPage,
             vaultRoot,
             uiStatePath,
+            hostRuntimePath,
             instanceKey,
             captureRequestPath,
             captureOutputPath,
@@ -649,6 +658,7 @@ internal static partial class VisualVerificationRunner
         string? startPage,
         string vaultPath,
         string uiStatePath,
+        string hostRuntimePath,
         string instanceKey,
         string captureRequestPath,
         string captureOutputPath,
@@ -672,6 +682,7 @@ internal static partial class VisualVerificationRunner
 
         psi.Environment[VerificationLaunchOptions.VaultPathVariable] = vaultPath;
         psi.Environment[VerificationLaunchOptions.UiStatePathVariable] = uiStatePath;
+        psi.Environment["GLASSWORK_HOST_RUNTIME_DIR"] = hostRuntimePath;
         psi.Environment[VerificationLaunchOptions.InstanceKeyVariable] = instanceKey;
         psi.Environment[VerificationLaunchOptions.SkipProtocolRegistrationVariable] = "1";
         psi.Environment[VerificationLaunchOptions.SkipUpdateCheckVariable] = "1";
