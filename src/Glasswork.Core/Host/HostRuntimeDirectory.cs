@@ -16,8 +16,12 @@ public static class HostRuntimeDirectory
     public const string UpdateLockFileName = "update.lock";
     public static readonly TimeSpan UpdateLockLifetime = TimeSpan.FromMinutes(10);
 
-    public static string Default => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Glasswork", "host-runtime");
+    // The environment override lets tests and the updater agree on a directory without touching the user's real one.
+    public static string Default =>
+        Environment.GetEnvironmentVariable("GLASSWORK_HOST_RUNTIME_DIR") is { Length: > 0 } overridden
+            ? overridden
+            : Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Glasswork", "host-runtime");
 
     public static bool IsUpdateInProgress(string directory, DateTime? nowUtc = null)
     {

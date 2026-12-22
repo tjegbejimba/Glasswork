@@ -60,7 +60,51 @@ function Invoke-ReleaseUpdate {
             param($message, $percentage)
         },
 
-        [bool]$ShowProgress = $true
+        [bool]$ShowProgress = $true,
+
+        [scriptblock]$HostDrainer = {
+            param($installDir, $runtimeDir, $timeoutSec)
+            $hostExe = Join-Path $installDir "Host\Glasswork.Host.exe"
+            if (!(Test-Path $hostExe)) {
+                return [pscustomobject]@{ Drained = $true; Message = "No Glasswork host is installed." }
+            }
+
+            # The host drains itself: it pauses writes, finishes accepted ones, then exits.
+            # Nothing here ever kills a process, so a write is never cut off.
+            $output = & $hostExe drain --install-dir $installDir --runtime-dir $runtimeDir --timeout-ms ($timeoutSec * 1000) 2>&1
+            $exitCode = $LASTEXITCODE
+            $message = ($output | Where-Object { $_ } | Select-Object -Last 1)
+            try { $message = ($message | ConvertFrom-Json).message } catch { }
+            if ($exitCode -ne 0) {
+                return [pscustomobject]@{ Drained = $false; Message = "$message" }
+            }
+
+            # Rex bridges leave on their own once told the host is draining; wait for them.
+            $deadline = (Get-Date).AddSeconds($timeoutSec)
+            $prefix = [System.IO.Path]::GetFullPath($installDir).TrimEnd('\') + '\'
+            while ($true) {
+                $holding = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+                    $_.Id -ne $PID -and $_.Path -and $_.Path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+                })
+                if ($holding.Count -eq 0) { break }
+                if ((Get-Date) -ge $deadline) {
+                    return [pscustomobject]@{
+                        Drained = $false
+                        Message = "Glasswork process(es) $($holding.Id -join ', ') are still running from the install directory."
+                    }
+                }
+                Start-Sleep -Milliseconds 200
+            }
+
+            [pscustomobject]@{ Drained = $true; Message = "$message" }
+        },
+
+        [int]$HostDrainTimeoutSec = 60,
+
+        [string]$RuntimeDirectory = $(
+            if ($env:GLASSWORK_HOST_RUNTIME_DIR) { $env:GLASSWORK_HOST_RUNTIME_DIR }
+            else { Join-Path $env:LOCALAPPDATA "Glasswork\host-runtime" }
+        )
     )
 
     $ErrorActionPreference = "Stop"
@@ -85,6 +129,10 @@ function Invoke-ReleaseUpdate {
     $appExited = $false
     $relaunchOnFailure = $false
     $stagingDirectory = "$installDirectory.update-staging"
+    $updateLockPath = $null
+    $ReleaseUpdateLock = {
+        if ($updateLockPath) { Remove-Item -Force $updateLockPath -ErrorAction SilentlyContinue }
+    }
 
     try {
         $mutex = New-Object System.Threading.Mutex($false, $MutexName)
@@ -209,6 +257,17 @@ function Invoke-ReleaseUpdate {
             Remove-Item -Recurse -Force $backupDirectory
         }
 
+        # Raise the lock so nothing starts a host from this install while binaries move, then
+        # let running hosts finish accepted writes and exit. A host that cannot drain in time
+        # aborts the update with the install untouched.
+        New-Item -ItemType Directory -Force -Path $RuntimeDirectory | Out-Null
+        $updateLockPath = Join-Path $RuntimeDirectory "update.lock"
+        Set-Content -Path $updateLockPath -Value "pid=$PID version=$Version"
+        $drain = & $HostDrainer $installDirectory $RuntimeDirectory $HostDrainTimeoutSec
+        if (!$drain -or !$drain.Drained) {
+            throw "Glasswork host did not stop in time, so the update was not applied and your work is untouched: $($drain.Message)"
+        }
+
         Move-Item -Path $installDirectory -Destination $backupDirectory
         $installMoved = $true
         Move-Item -Path $stagingDirectory -Destination $installDirectory
@@ -234,6 +293,7 @@ function Invoke-ReleaseUpdate {
             $progressBar.Value = 100
             [System.Windows.Forms.Application]::DoEvents()
         }
+        & $ReleaseUpdateLock
         & $Relauncher $InstallExePath
         $installMoved = $false
         Remove-Item -Recurse -Force $backupDirectory -ErrorAction SilentlyContinue
@@ -248,12 +308,14 @@ function Invoke-ReleaseUpdate {
             Move-Item -Path $backupDirectory -Destination $installDirectory
             $installMoved = $false
         }
+        & $ReleaseUpdateLock
 
         if ($appExited -and $relaunchOnFailure -and (Test-Path $InstallExePath)) {
             & $Relauncher $InstallExePath
         }
     }
     finally {
+        & $ReleaseUpdateLock
         if ($progressForm) {
             try { $progressForm.Close() } catch { }
             try { $progressForm.Dispose() } catch { }
