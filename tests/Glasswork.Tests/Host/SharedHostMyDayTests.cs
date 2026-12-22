@@ -70,4 +70,62 @@ public sealed class SharedHostMyDayTests
             if (!bridge.WaitForExit(5000)) bridge.Kill(entireProcessTree: true);
         }
     }
+
+    [TestMethod]
+    public async Task RexBridge_RemoveCommand_DismissesADueOnlyTaskAndReportsTheOutcome()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("due-only", "Due today", due: h.D(0));
+        var taskFile = Path.Combine(h.TodoPath, "due-only.md");
+        var before = File.ReadAllBytes(taskFile);
+
+        var start = new System.Diagnostics.ProcessStartInfo(
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "dotnet", "dotnet.exe"))
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            WorkingDirectory = h.Root,
+        };
+        foreach (var a in new[] { HostTestHarness.HostDllPath(), "bridge", "--vault", h.VaultRoot, "--ui-state-path", h.UiStatePath, "--idle-timeout-ms", "1500" })
+            start.ArgumentList.Add(a);
+        using var bridge = System.Diagnostics.Process.Start(start)!;
+        try
+        {
+            async Task<System.Text.Json.JsonElement> NextAsync(string type)
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                while (true)
+                {
+                    var line = await bridge.StandardOutput.ReadLineAsync(cts.Token) ?? throw new AssertFailedException("Bridge closed.");
+                    var doc = System.Text.Json.JsonDocument.Parse(line).RootElement.Clone();
+                    if (doc.GetProperty("type").GetString() == type) return doc;
+                }
+            }
+
+            var first = (await NextAsync("snapshot")).GetProperty("snapshot");
+            var row = first.GetProperty("today")[0];
+            Assert.AreEqual("due-only", row.GetProperty("taskId").GetString());
+
+            var command = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                type = "remove",
+                commandId = "rex-1",
+                observedDay = first.GetProperty("localDay").GetString(),
+                targets = new[] { new { taskId = "due-only", observedRevision = row.GetProperty("resourceRevision").GetString() } },
+            });
+            await bridge.StandardInput.WriteLineAsync(command);
+
+            var outcome = (await NextAsync("outcome")).GetProperty("outcome");
+            Assert.AreEqual("committed", outcome.GetProperty("status").GetString()?.ToLowerInvariant());
+            Assert.AreEqual("rex-1", outcome.GetProperty("commandId").GetString());
+            CollectionAssert.AreEqual(before, File.ReadAllBytes(taskFile));
+        }
+        finally
+        {
+            try { bridge.StandardInput.Close(); } catch (IOException) { }
+            if (!bridge.WaitForExit(5000)) bridge.Kill(entireProcessTree: true);
+        }
+    }
 }
