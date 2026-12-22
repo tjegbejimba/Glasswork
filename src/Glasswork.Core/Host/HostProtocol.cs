@@ -9,8 +9,9 @@ namespace Glasswork.Core.Host;
 public static class HostProtocol
 {
     public const int Major = 1;
-    public const int Minor = 0;
+    public const int Minor = 1;
     public const string CapabilityMyDayRead = "my-day.read";
+    public const string CapabilityTaskDetailRead = "task-detail.read";
 
     public static readonly JsonSerializerOptions Json = Create();
 

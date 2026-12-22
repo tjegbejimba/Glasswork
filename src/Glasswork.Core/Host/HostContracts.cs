@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Glasswork.Core.Models;
 
 namespace Glasswork.Core.Host;
 
@@ -81,6 +82,30 @@ public sealed record CommandOutcome(
     string? Message,
     MyDaySnapshot? Snapshot);
 
+public enum TaskDetailAvailability
+{
+    Readable,
+    /// <summary>No Task has this id (never existed, deleted or moved). Nothing can be written to it.</summary>
+    Missing,
+    /// <summary>The Task file exists but cannot be read right now. Nothing can be written to it.</summary>
+    Unreadable,
+}
+
+/// <summary>
+/// One Task's detail as the host sees it: the shared presentation-neutral
+/// <see cref="TaskDetailProjection"/> plus the My Day context a client needs to keep a Task open
+/// after it leaves My Day. Identified by <see cref="TaskId"/>, never by a list position.
+/// <see cref="IsWritable"/> is false whenever the Task is missing, unreadable or read-only.
+/// </summary>
+public sealed record TaskDetailSnapshot(
+    string TaskId,
+    TaskDetailAvailability Availability,
+    string? Message,
+    bool InMyDay,
+    bool IsWritable,
+    string? ResourceRevision,
+    TaskDetailProjection? Projection);
+
 public enum HostConnectionState
 {
     /// <summary>Starting or attaching to the host; no snapshot yet.</summary>
@@ -140,6 +165,21 @@ public interface IHostSession : IMyDaySnapshotSource, IAsyncDisposable
 
     /// <summary>What the host recorded for a command id, or <see cref="CommandStatus.Unknown"/>.</summary>
     Task<CommandOutcome> GetCommandOutcomeAsync(string commandId, CancellationToken cancellationToken);
+
+    /// <summary>Reads one Task's detail without watching it.</summary>
+    Task<TaskDetailSnapshot> GetTaskDetailAsync(string taskId, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Reads one Task's detail and keeps it open: <see cref="TaskDetailChanged"/> then fires
+    /// whenever the host sees a different state for it (including after a reconnect), whether or
+    /// not the Task is still in My Day. Release with <see cref="CloseTaskDetailAsync"/>.
+    /// </summary>
+    Task<TaskDetailSnapshot> OpenTaskDetailAsync(string taskId, CancellationToken cancellationToken);
+
+    Task CloseTaskDetailAsync(string taskId, CancellationToken cancellationToken);
+
+    /// <summary>Raised on a background thread for every open Task detail whose state changed.</summary>
+    event EventHandler<TaskDetailSnapshot>? TaskDetailChanged;
 }
 
 public interface IGlassworkHostClient
@@ -147,5 +187,8 @@ public interface IGlassworkHostClient
     IHostSession Open(HostClientInfo info);
 }
 
-public sealed class HostUnavailableException(string message, Exception? inner = null)
+public class HostUnavailableException(string message, Exception? inner = null)
     : Exception(message, inner);
+
+/// <summary>The host answered but refused the request, so retrying the same request cannot help.</summary>
+public sealed class HostRejectedException(string message) : HostUnavailableException(message);

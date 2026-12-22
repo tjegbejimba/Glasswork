@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Glasswork.Core.Host;
+using Glasswork.Core.Models;
 using Glasswork.Core.Queries;
 using Glasswork.Core.Services;
 
@@ -36,6 +37,7 @@ public sealed class HostServer : IAsyncDisposable
     private readonly FileSystemWatcher _uiStateWatcher;
     private readonly Debouncer _recompute;
     private readonly MyDayRemoval _removal;
+    private readonly TaskDetailProjectionService _detail;
     private MyDaySnapshot? _current;
     private string? _currentFingerprint;
     private long _revision;
@@ -55,6 +57,7 @@ public sealed class HostServer : IAsyncDisposable
         _index = new IndexService(_vault);
         _index.EnsureLoaded();
         _query = new WarmIndexTaskQuery(_index, new BacklinkIndex());
+        _detail = new TaskDetailProjectionService(_vault, index: _index);
         _removal = new MyDayRemoval(
             _vault,
             new ResourceMutationService(paths.TaskDirectory, _vault),
@@ -223,7 +226,7 @@ public sealed class HostServer : IAsyncDisposable
                         HostProtocol.Minor,
                         HostVersion,
                         Environment.ProcessId,
-                        [HostProtocol.CapabilityMyDayRead]), HostProtocol.Json)));
+                        [HostProtocol.CapabilityMyDayRead, HostProtocol.CapabilityTaskDetailRead]), HostProtocol.Json)));
                     break;
                 case "subscribe":
                 {
@@ -265,6 +268,27 @@ public sealed class HostServer : IAsyncDisposable
                 case "getMyDay":
                     await client.SendAsync(Ok(id, JsonSerializer.SerializeToNode(
                         Publish(), HostProtocol.Json)));
+                    break;
+                case "getTaskDetail":
+                {
+                    var detail = BuildDetail(RequiredTaskId(request), Publish());
+                    await client.SendAsync(Ok(id, JsonSerializer.SerializeToNode(detail, HostProtocol.Json)));
+                    break;
+                }
+                case "openTaskDetail":
+                {
+                    var taskId = RequiredTaskId(request);
+                    // Publishing first keeps the initial read from also arriving as a push.
+                    var day = Publish();
+                    lock (client.OpenDetails) client.OpenDetails[taskId] = null;
+                    var detail = BuildDetail(taskId, day);
+                    lock (client.OpenDetails) client.OpenDetails[taskId] = DetailFingerprint(detail);
+                    await client.SendAsync(Ok(id, JsonSerializer.SerializeToNode(detail, HostProtocol.Json)));
+                    break;
+                }
+                case "closeTaskDetail":
+                    lock (client.OpenDetails) client.OpenDetails.Remove(RequiredTaskId(request));
+                    await client.SendAsync(Ok(id, null));
                     break;
                 default:
                     await client.SendAsync(Error(id, $"Unknown request '{type}'."));
@@ -316,8 +340,74 @@ public sealed class HostServer : IAsyncDisposable
         }
 
         if (changed && broadcast) Broadcast(snapshot);
+        if (broadcast) PushOpenDetails(snapshot);
         Touch();
         return snapshot;
+    }
+
+    private static string RequiredTaskId(JsonObject request) =>
+        request["taskId"]?.GetValue<string>() is { Length: > 0 } taskId
+            ? taskId
+            : throw new JsonException("Missing taskId.");
+
+    private static string DetailFingerprint(TaskDetailSnapshot detail) =>
+        JsonSerializer.Serialize(detail, HostProtocol.Json);
+
+    // The detail is read from the Task file itself, so a Task that left My Day (or was never
+    // in it) stays readable; only the InMyDay flag reflects the plan.
+    private TaskDetailSnapshot BuildDetail(string taskId, MyDaySnapshot day)
+    {
+        var inMyDay = ContainsTask(day.Today, taskId);
+        GlassworkTask? task;
+        try { task = _vault.Load(taskId); }
+        catch (ArgumentException) { task = null; }
+        catch (Exception ex)
+        {
+            return new TaskDetailSnapshot(
+                taskId, TaskDetailAvailability.Unreadable, $"Task '{taskId}' cannot be read right now: {ex.Message}",
+                inMyDay, false, null, null);
+        }
+
+        if (task is null)
+            return new TaskDetailSnapshot(
+                taskId, TaskDetailAvailability.Missing, $"Task '{taskId}' no longer exists.",
+                inMyDay, false, null, null);
+
+        var projection = _detail.Build(task, includeArtifacts: false);
+        return new TaskDetailSnapshot(
+            taskId, TaskDetailAvailability.Readable, null, inMyDay,
+            !projection.Visibility.IsReadOnly, projection.ResourceRevision, projection);
+    }
+
+    private static bool ContainsTask(IReadOnlyList<MyDayRow> rows, string taskId) =>
+        rows.Any(row => row.TaskId == taskId || (row.Children is { } children && ContainsTask(children, taskId)));
+
+    private void PushOpenDetails(MyDaySnapshot day)
+    {
+        ClientConnection[] targets;
+        lock (_clientLock) targets = [.. _clients];
+        var cache = new Dictionary<string, TaskDetailSnapshot>(StringComparer.Ordinal);
+        foreach (var client in targets)
+        {
+            string[] open;
+            lock (client.OpenDetails) open = [.. client.OpenDetails.Keys];
+            foreach (var taskId in open)
+            {
+                if (!cache.TryGetValue(taskId, out var detail))
+                    cache[taskId] = detail = BuildDetail(taskId, day);
+                var fingerprint = DetailFingerprint(detail);
+                lock (client.OpenDetails)
+                {
+                    if (!client.OpenDetails.TryGetValue(taskId, out var last) || last == fingerprint) continue;
+                    client.OpenDetails[taskId] = fingerprint;
+                }
+                _ = client.SendAsync(new JsonObject
+                {
+                    ["type"] = "detailPush",
+                    ["detail"] = JsonSerializer.SerializeToNode(detail, HostProtocol.Json),
+                });
+            }
+        }
     }
 
     private void Broadcast(MyDaySnapshot snapshot)
@@ -353,6 +443,7 @@ public sealed class HostServer : IAsyncDisposable
         private readonly SemaphoreSlim _lock = new(1, 1);
         private readonly StreamWriter _writer = new(pipe, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
         public string Role { get; set; } = "unknown";
+        public Dictionary<string, string?> OpenDetails { get; } = new(StringComparer.Ordinal);
 
         public async Task SendAsync(JsonObject message)
         {

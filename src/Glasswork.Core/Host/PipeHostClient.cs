@@ -42,6 +42,7 @@ public sealed class PipeHostClient(
         private readonly SemaphoreSlim _writeLock = new(1, 1);
         private readonly object _gate = new();
         private readonly Dictionary<long, TaskCompletionSource<JsonNode?>> _pending = [];
+        private readonly HashSet<string> _watched = new(StringComparer.Ordinal);
         private StreamWriter? _writer;
         private long _nextId;
         private HostConnectionState _state = HostConnectionState.Connecting;
@@ -60,8 +61,48 @@ public sealed class PipeHostClient(
         public string? IncompatibleReason { get; private set; }
         public event EventHandler<MyDaySnapshot>? Changed;
         public event EventHandler<HostConnectionState>? StateChanged;
+        public event EventHandler<TaskDetailSnapshot>? TaskDetailChanged;
 
-        public async Task<MyDaySnapshot> GetMyDayAsync(CancellationToken cancellationToken)
+        public async Task<MyDaySnapshot> GetMyDayAsync(CancellationToken cancellationToken) =>
+            await ReadAsync<MyDaySnapshot>("getMyDay", null, "snapshot", cancellationToken).ConfigureAwait(false);
+
+        public Task<TaskDetailSnapshot> GetTaskDetailAsync(string taskId, CancellationToken cancellationToken) =>
+            ReadAsync<TaskDetailSnapshot>(
+                "getTaskDetail", new JsonObject { ["taskId"] = taskId }, "Task detail", cancellationToken);
+
+        public async Task<TaskDetailSnapshot> OpenTaskDetailAsync(string taskId, CancellationToken cancellationToken)
+        {
+            lock (_gate) _watched.Add(taskId);
+            try
+            {
+                return await ReadAsync<TaskDetailSnapshot>(
+                    "openTaskDetail", new JsonObject { ["taskId"] = taskId }, "Task detail", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch
+            {
+                lock (_gate) _watched.Remove(taskId);
+                throw;
+            }
+        }
+
+        public async Task CloseTaskDetailAsync(string taskId, CancellationToken cancellationToken)
+        {
+            lock (_gate) _watched.Remove(taskId);
+            if (State != HostConnectionState.Live) return;
+            try
+            {
+                await RequestAsync(
+                    "closeTaskDetail", new JsonObject { ["taskId"] = taskId },
+                    DateTime.UtcNow + _readTimeout, cancellationToken).ConfigureAwait(false);
+            }
+            catch (HostUnavailableException)
+            {
+                // A reconnect only re-opens what is still watched, so a lost close is harmless.
+            }
+        }
+
+        private async Task<T> ReadAsync<T>(string type, JsonObject? args, string what, CancellationToken cancellationToken)
         {
             var deadline = DateTime.UtcNow + _readTimeout;
             while (true)
@@ -76,11 +117,11 @@ public sealed class PipeHostClient(
                 {
                     try
                     {
-                        var result = await RequestAsync("getMyDay", null, deadline, cancellationToken).ConfigureAwait(false);
-                        return result.Deserialize<MyDaySnapshot>(HostProtocol.Json)
-                               ?? throw new HostUnavailableException("The Glasswork host returned an empty snapshot.");
+                        var result = await RequestAsync(type, args?.DeepClone() as JsonObject, deadline, cancellationToken).ConfigureAwait(false);
+                        return result.Deserialize<T>(HostProtocol.Json)
+                               ?? throw new HostUnavailableException($"The Glasswork host returned an empty {what}.");
                     }
-                    catch (HostUnavailableException) when (DateTime.UtcNow < deadline)
+                    catch (HostUnavailableException ex) when (ex is not HostRejectedException && DateTime.UtcNow < deadline)
                     {
                         // Connection dropped mid-read; wait for the reconnect.
                     }
@@ -221,6 +262,16 @@ public sealed class PipeHostClient(
             SetState(HostConnectionState.Live);
             Changed?.Invoke(this, snapshot);
 
+            // Catch up every open Task detail: anything that changed while detached is re-read now.
+            string[] watched;
+            lock (_gate) watched = [.. _watched];
+            foreach (var taskId in watched)
+            {
+                var detail = await RequestAsync("openTaskDetail", new JsonObject { ["taskId"] = taskId }, deadline, ct).ConfigureAwait(false);
+                if (detail.Deserialize<TaskDetailSnapshot>(HostProtocol.Json) is { } reopened)
+                    TaskDetailChanged?.Invoke(this, reopened);
+            }
+
             await readerTask.ConfigureAwait(false);
         }
 
@@ -234,6 +285,15 @@ public sealed class PipeHostClient(
                 try { node = JsonNode.Parse(line); }
                 catch (JsonException) { continue; }
                 if (node is not JsonObject obj) continue;
+
+                if (obj["type"]?.GetValue<string>() == "detailPush")
+                {
+                    var detail = obj["detail"].Deserialize<TaskDetailSnapshot>(HostProtocol.Json);
+                    bool stillOpen;
+                    lock (_gate) stillOpen = detail is not null && _watched.Contains(detail.TaskId);
+                    if (stillOpen) TaskDetailChanged?.Invoke(this, detail!);
+                    continue;
+                }
 
                 if (obj["type"]?.GetValue<string>() == "push")
                 {
@@ -252,7 +312,7 @@ public sealed class PipeHostClient(
                 if (obj["ok"]?.GetValue<bool>() == true)
                     tcs.TrySetResult(obj["result"]);
                 else
-                    tcs.TrySetException(new HostUnavailableException(
+                    tcs.TrySetException(new HostRejectedException(
                         obj["error"]?.GetValue<string>() ?? "The Glasswork host rejected the request."));
             }
         }
