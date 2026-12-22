@@ -54,3 +54,6 @@ retargets another Subtask. The feedback line shows the result. If the result is 
 mid-write), pressing `x` again reuses the same command id, so the host replays the recorded
 outcome instead of writing twice. Not connected or read-only Tasks never write. The key still
 needs a walkthrough on a real Rex install (Mac) before it is considered verified.
+## App updates
+
+During an app update the host drains and the bridge exits; the block shows stale/read-only data and `bridge.lua` restarts the bridge with backoff (1s to 15s) until a compatible host is available, then the block takes a fresh snapshot. Writes re-enable only after any uncertain command is reconciled. Assumes Rex's `rex.exec.start` supports an `exit` callback (unverified; see the release-acceptance checklist).

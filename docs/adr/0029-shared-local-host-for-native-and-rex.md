@@ -58,7 +58,10 @@ data read-only; native preserves drafts and pauses only affected actions.
 Reconnect automatically. Reconcile uncertain writes by mutation ID and fetch
 a fresh snapshot after reconnect or missed updates before enabling writes.
 App updates drain writes and reconnect clients; incompatible versions require
-an explicit restart or update.
+an explicit restart or update. The updater holds an update lock, asks hosts
+to drain (bounded timeout, failure leaves the old install running), and waits
+for them to exit before moving the install directory, because a running
+`Glasswork.Host.exe` would block the move.
 
 First prove that Rex starts alone, native joins and dismisses a due Task,
 and Rex reflects the dismissal live and after reconnect. Then prove guarded

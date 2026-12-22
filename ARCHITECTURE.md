@@ -428,6 +428,20 @@ per Vault + UI State pair. See ADR 0029.
   fetches a fresh snapshot before writes resume; while not Live, writes are
   rejected (no offline queue).
 
+  **App update handoff** (ADR 0029, protocol minor 3, capability `host.drain`):
+  `Invoke-ReleaseUpdate.ps1` takes the **update lock** (`update.lock` in the host
+  runtime directory, `%LOCALAPPDATA%\Glasswork\host-runtime` or
+  `GLASSWORK_HOST_RUNTIME_DIR`), runs `Glasswork.Host.exe drain`, and moves the
+  install directory only after every registered host has drained and exited.
+  A host drains by refusing new writes, finishing accepted ones, and exiting;
+  on timeout it resumes writes and the updater fails with a clear message and
+  relaunches the old app (never kills mid-write). While the lock is held new
+  hosts and bridges refuse to start; clients show **Updating** (read-only,
+  native drafts kept), retry, then reconcile any uncertain write by its
+  original command ID and take a fresh snapshot before going Live. An
+  incompatible client or host stays read-only with an "update or restart the
+  <client|host>" message; there is no direct-file fallback.
+
 ## Cross-cutting
 
 - **Service locator pattern** — `App.Vault`, `App.Tasks`, `App.Index`,

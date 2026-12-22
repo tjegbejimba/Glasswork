@@ -132,6 +132,8 @@
 | **Rex adapter** | The opt-in `RexAdapter\` Lua block shipped beside the app that renders the My Day snapshot read-only in Rex through `Glasswork.Host.exe bridge`. Installation never edits Rex configuration; the user loads it explicitly. | Rex block, Rex plugin |
 | **My Day removal command** | The host's guarded, idempotent `RemoveFromMyDayAsync` (by command id): a due-only dismissal changes only DevBox-local UI State; a pinned removal clears the pin and records the dismissal, reporting `Committed` only after both stores persist, `Conflict` when the observed day or Task revision no longer matches. | dismiss API, remove call |
 | **Dismissal intent** | The host's durable journal entry (beside the UI State file) recorded before a pinned-and-due removal touches either store, so an interrupted removal can be recovered. Recovery completes only if the original local day and expected Task state still match; otherwise it becomes an explicit conflict and nothing is overwritten. | pending removal, undo log |
+| **Host drain** | The updater-requested handoff in which the Shared host stops accepting writes, finishes accepted ones, and exits so binaries can be replaced; it times out by resuming writes, never by killing. | shutdown, kill |
+| **Update lock** | The `update.lock` file in the host runtime directory held by the updater; while present, hosts and bridges refuse to start and clients show the **Updating** state (read-only). | update flag |
 
 ## Naming conventions
 
