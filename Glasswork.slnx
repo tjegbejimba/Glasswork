@@ -2,6 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/Glasswork.Core/Glasswork.Core.csproj" />
     <Project Path="src/Glasswork.Cli/Glasswork.Cli.csproj" />
+    <Project Path="src/Glasswork.Host/Glasswork.Host.csproj" />
   </Folder>
   <Folder Name="/src/Glasswork.App/">
     <Project Path="src/Glasswork.App/Glasswork.csproj">

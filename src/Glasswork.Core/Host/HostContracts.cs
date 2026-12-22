@@ -1,0 +1,100 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Glasswork.Core.Host;
+
+/// <summary>A composed My Day at one host revision (ADR 0029). Rows are display-ready for any client.</summary>
+public sealed record MyDaySnapshot(
+    long Revision,
+    string LocalDay,
+    IReadOnlyList<MyDayRow> Today,
+    IReadOnlyList<MyDayRow> RecentlyCompleted,
+    IReadOnlyList<MyDayRow> Suggestions);
+
+/// <summary>
+/// One My Day row. <see cref="Markdown"/> carries the Task in its canonical file form so native
+/// Glasswork can rebuild its full row model; lightweight clients read the flat fields.
+/// <see cref="TodaysSubtasks"/> are the promoted inline Subtasks (distinct from
+/// <see cref="Children"/>, the child Tasks nested under a PBI container).
+/// </summary>
+public sealed record MyDayRow(
+    string TaskId,
+    string Title,
+    string Status,
+    string Priority,
+    string Type,
+    string? Due,
+    string? MyDay,
+    string? ParentId,
+    string? ResourceRevision,
+    string Markdown,
+    IReadOnlyList<MyDaySubtask>? TodaysSubtasks,
+    IReadOnlyList<MyDayRow>? Children);
+
+public sealed record MyDaySubtask(int Index, string Text, bool IsCompleted, string Status);
+
+/// <summary>Anything that can produce the canonical My Day. Native My Day reads only through this.</summary>
+public interface IMyDaySnapshotSource
+{
+    Task<MyDaySnapshot> GetMyDayAsync(CancellationToken cancellationToken);
+}
+
+public enum HostConnectionState
+{
+    /// <summary>Starting or attaching to the host; no snapshot yet.</summary>
+    Connecting,
+    /// <summary>Attached, with a current snapshot. The only state that serves reads.</summary>
+    Live,
+    /// <summary>Connection lost; reconnecting. Reads fail rather than serve old data.</summary>
+    Stale,
+    /// <summary>The host speaks an incompatible protocol; an update or restart is required.</summary>
+    Incompatible,
+    Closed,
+}
+
+/// <summary>Identifies a client at handshake. <see cref="Role"/> is e.g. "native", "rex" or "test".</summary>
+public sealed record HostClientInfo(string Role, string ComponentVersion, string BuildId = "")
+{
+    public int ProtocolMajor { get; init; } = HostProtocol.Major;
+    public int ProtocolMinor { get; init; } = HostProtocol.Minor;
+}
+
+public sealed record HostInfo(
+    int ProtocolMajor,
+    int ProtocolMinor,
+    string HostVersion,
+    int ProcessId,
+    IReadOnlyList<string> Capabilities);
+
+/// <summary>
+/// One client's attachment to the shared host. Opening never blocks: connecting, starting the
+/// host on demand and reconnecting happen in the background. There is deliberately no direct
+/// file fallback: when not <see cref="HostConnectionState.Live"/> a read fails with
+/// <see cref="HostUnavailableException"/>.
+/// </summary>
+public interface IHostSession : IMyDaySnapshotSource, IAsyncDisposable
+{
+    HostConnectionState State { get; }
+    HostInfo? Host { get; }
+
+    /// <summary>Reason the session is <see cref="HostConnectionState.Incompatible"/>, if it is.</summary>
+    string? IncompatibleReason { get; }
+
+    /// <summary>
+    /// Raised with the current snapshot on every attach (initial read and each reconnect catch-up)
+    /// and whenever the host publishes a new revision. Raised on a background thread.
+    /// </summary>
+    event EventHandler<MyDaySnapshot>? Changed;
+
+    event EventHandler<HostConnectionState>? StateChanged;
+}
+
+public interface IGlassworkHostClient
+{
+    IHostSession Open(HostClientInfo info);
+}
+
+public sealed class HostUnavailableException(string message, Exception? inner = null)
+    : Exception(message, inner);

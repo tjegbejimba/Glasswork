@@ -21,6 +21,7 @@ public partial class MyDayViewModel : ObservableObject
     private readonly IUiStateService? _uiState;
     private readonly IPerformanceTracer _performanceTracer;
     private readonly ITaskQuery _taskQuery;
+    private readonly Glasswork.Core.Host.IMyDaySnapshotSource? _snapshotSource;
     private readonly PlannerSubtaskIdentityStore _plannerIdentities = new();
     internal IReadOnlyDictionary<string, GlassworkTask> LastRefreshTasks { get; private set; } =
         new Dictionary<string, GlassworkTask>(StringComparer.Ordinal);
@@ -69,6 +70,20 @@ public partial class MyDayViewModel : ObservableObject
         IUiStateService? uiState,
         ITaskQuery? taskQuery,
         IPerformanceTracer? performanceTracer)
+        : this(vault, taskService, index, uiState, taskQuery, performanceTracer, null) { }
+
+    /// <param name="snapshotSource">
+    /// When supplied (the native app, ADR 0029) My Day reads come from the shared local
+    /// host asynchronously. A failed read is surfaced, never answered from the local Index.
+    /// </param>
+    public MyDayViewModel(
+        VaultService vault,
+        TaskService taskService,
+        IndexService index,
+        IUiStateService? uiState,
+        ITaskQuery? taskQuery,
+        IPerformanceTracer? performanceTracer,
+        Glasswork.Core.Host.IMyDaySnapshotSource? snapshotSource)
     {
         _vault = vault ?? throw new ArgumentNullException(nameof(vault));
         _taskService = taskService ?? throw new ArgumentNullException(nameof(taskService));
@@ -77,6 +92,7 @@ public partial class MyDayViewModel : ObservableObject
         _uiState = uiState;
         _performanceTracer = performanceTracer ?? PerformanceTracer.Disabled;
         _taskQuery = taskQuery ?? new WarmIndexTaskQuery(index, new BacklinkIndex());
+        _snapshotSource = snapshotSource;
     }
 
     private static IndexService EnsureSeededIndex(VaultService vault)
@@ -89,15 +105,18 @@ public partial class MyDayViewModel : ObservableObject
     private static string DismissKey(string taskId) =>
         MyDayDismissals.KeyFor(taskId, System.DateOnly.FromDateTime(System.DateTime.Today));
 
-    private bool IsDismissedToday(string taskId) =>
-        _uiState?.Get<bool>(DismissKey(taskId)) ?? false;
-
     internal void ReconcilePlannerIdentities(GlassworkTask task) =>
         _plannerIdentities.Reconcile(task);
 
     [RelayCommand]
     public void Refresh()
     {
+        if (_snapshotSource is not null)
+        {
+            _ = RefreshFromHostAsync();
+            return;
+        }
+
         Refreshing?.Invoke();
         using (var trace = _performanceTracer.BeginSpan("my_day.refresh_data"))
         {
@@ -114,116 +133,85 @@ public partial class MyDayViewModel : ObservableObject
         Refreshed?.Invoke();
     }
 
-    private void RefreshData(IPerformanceTraceScope trace)
+    private int _hostRefreshRequests;
+    private int _hostRefreshRunning;
+    private string? _hostError;
+
+    // Coalesces overlapping requests: one read in flight, one more queued if anything
+    // asked while it ran. The await continuation resumes on the caller's (UI) context.
+    private async System.Threading.Tasks.Task RefreshFromHostAsync()
     {
-        var queryTime = DateTimeOffset.Now;
-        var today = DateOnly.FromDateTime(queryTime.Date);
+        System.Threading.Interlocked.Increment(ref _hostRefreshRequests);
+        if (System.Threading.Interlocked.Exchange(ref _hostRefreshRunning, 1) == 1)
+            return;
 
-        var queryResult = _taskQuery is IWarmTaskQueryExecution warmTaskQuery
-            ? warmTaskQuery.ExecuteWithSnapshotContext(
-                taskIds => CreateMyDayRequest(queryTime, taskIds))
-            : _taskQuery.Execute(CreateMyDayRequest(queryTime, _index.Tasks.Keys));
-        EnsureSuccessful(queryResult, "My Day");
-        var all = queryResult.MaterializeSourceTasks();
-        LastRefreshTasks = all;
-        var todayTasks = queryResult.MaterializeTasks();
-        foreach (var task in all.Values)
-            _plannerIdentities.Reconcile(task);
-        foreach (var task in todayTasks)
-            _plannerIdentities.Reconcile(task);
-        var targetTodayTasks = new List<GlassworkTask>();
-        foreach (var task in todayTasks)
+        try
         {
-            // Attach TodaysSubtasks for virtually-promoted tasks per ADR 0008
-            // A PBI is a container: it must not count its own (import-stamped)
-            // due as a direct promotion, otherwise its actionable children get
-            // hidden (TodaysSubtasks nulled). It still renders as a container
-            // when surfaced via a child subtask.
-            var directlyPromoted =
-                task.MyDay.HasValue ||
-                (task.Type != GlassworkTask.Types.Pbi
-                 && task.Due.HasValue
-                 && System.DateOnly.FromDateTime(task.Due.Value.Date) <= today
-                 && task.Status != GlassworkTask.Statuses.Done);
-            task.TodaysSubtasks = task.Type == GlassworkTask.Types.Pbi || !directlyPromoted
-                ? MyDayPromotionPolicy.TodaysSubtasks(task, today)
-                : null;
-            targetTodayTasks.Add(task);
-        }
-        LastRefreshIndependentlyPromotedTaskIds = targetTodayTasks
-            .Select(task => task.Id)
-            .ToHashSet(StringComparer.Ordinal);
-
-        // Cross-file PBI container grouping (issue #337 / ADR 0017): nest promoted child
-        // Tasks under their parent PBI, pulling the PBI in as a container-only host.
-        // Presentation-only — the promotion policy that produced targetTodayTasks above
-        // is unchanged; a container-only PBI is a host, not independently "in My Day".
-        var groupedTodayTasks = MyDayContainerGrouper.Group(targetTodayTasks, all, today);
-        ReconcileTaskCollection(TodayTasks, groupedTodayTasks);
-
-        // Recently completed: tasks completed today that were on My Day today (real or virtual).
-        var recentlyCompleted = all.Values
-            .Where(IsRecentlyCompleted)
-            .OrderByDescending(t => t.CompletedAt)
-            .ToList();
-        ReconcileTaskCollection(RecentlyCompletedTasks, recentlyCompleted);
-
-        // Suggestions: yesterday's incomplete + high priority not on My Day (and not already shown).
-        // Note: due-today/overdue tasks are no longer in suggestions because they're virtually
-        // included in TodayTasks above.
-        var yesterday = System.DateTime.Today.AddDays(-1);
-        // Everything visible in My Day after grouping — top-level rows plus nested
-        // children and pulled-in container hosts — is excluded from suggestions.
-        var alreadyToday = new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
-        foreach (var row in groupedTodayTasks)
-        {
-            alreadyToday.Add(row.Id);
-            if (row.TodaysChildren is not null)
+            while (true)
             {
-                foreach (var child in row.TodaysChildren) alreadyToday.Add(child.Id);
+                var observed = System.Threading.Volatile.Read(ref _hostRefreshRequests);
+                Glasswork.Core.Host.MyDaySnapshot? snapshot = null;
+                string? failure = null;
+                try
+                {
+                    snapshot = await _snapshotSource!.GetMyDayAsync(default);
+                }
+                catch (Exception ex)
+                {
+                    failure = ex.Message;
+                }
+
+                Refreshing?.Invoke();
+                if (snapshot is not null)
+                {
+                    using var trace = _performanceTracer.BeginSpan("my_day.refresh_data");
+                    ApplyComposition(Glasswork.Core.Host.MyDaySnapshotHydrator.ToComposition(snapshot), trace);
+                    if (_hostError is not null && ErrorMessage == _hostError) ErrorMessage = null;
+                    _hostError = null;
+                }
+                else
+                {
+                    _hostError = $"Glasswork host unavailable — showing the last known My Day. {failure}";
+                    ErrorMessage = _hostError;
+                }
+                Refreshed?.Invoke();
+
+                if (System.Threading.Interlocked.CompareExchange(ref _hostRefreshRequests, 0, observed) == observed)
+                    return;
             }
         }
-        var suggestions = all.Values.Where(t =>
-            !t.IsTerminal &&
-            t.Status != GlassworkTask.Statuses.Blocked &&
-            !alreadyToday.Contains(t.Id) &&
-            (
-                (t.MyDay.HasValue && t.MyDay.Value.Date < System.DateTime.Today) || // carryover
-                t.Priority is "high" or "urgent"                                      // high priority
-            ))
-            .Take(10)
-            .ToList();
-        ReconcileTaskCollection(Suggestions, suggestions);
+        finally
+        {
+            System.Threading.Interlocked.Exchange(ref _hostRefreshRunning, 0);
+        }
+    }
+
+    private void RefreshData(IPerformanceTraceScope trace)
+    {
+        var composition = MyDayComposer.Compose(
+            _taskQuery,
+            _index.Tasks.Keys,
+            (taskId, day) => _uiState?.Get<bool>(MyDayDismissals.KeyFor(taskId, day)) ?? false,
+            TimeProvider.System.GetLocalNow());
+
+        LastRefreshTasks = composition.SourceTasks;
+        foreach (var task in composition.SourceTasks.Values)
+            _plannerIdentities.Reconcile(task);
+        foreach (var task in composition.TodayTasks)
+            _plannerIdentities.Reconcile(task);
+        LastRefreshIndependentlyPromotedTaskIds = composition.IndependentlyPromotedTaskIds;
+        ApplyComposition(composition, trace);
+    }
+
+    private void ApplyComposition(MyDayComposition composition, IPerformanceTraceScope trace)
+    {
+        ReconcileTaskCollection(TodayTasks, composition.TodayTasks);
+        ReconcileTaskCollection(RecentlyCompletedTasks, composition.RecentlyCompleted);
+        ReconcileTaskCollection(Suggestions, composition.Suggestions);
 
         trace.SetCount("today_count", TodayTasks.Count);
         trace.SetCount("recently_completed_count", RecentlyCompletedTasks.Count);
         trace.SetCount("suggestion_count", Suggestions.Count);
-    }
-
-    private TaskQueryRequest CreateMyDayRequest(
-        DateTimeOffset queryTime,
-        IEnumerable<string> taskIds)
-    {
-        var dismissed = taskIds
-            .Where(IsDismissedToday)
-            .ToHashSet(StringComparer.Ordinal);
-        return new TaskQueryRequest(
-            queryTime,
-            new MyDayTaskSelection(
-                dismissed,
-                IncludeDone: false,
-                IncludeSubtasks: false));
-    }
-
-    private static void EnsureSuccessful(TaskQueryResult result, string selection)
-    {
-        if (result.IsSuccess)
-            return;
-
-        var diagnostics = string.Join(
-            "; ",
-            result.Diagnostics.Select(diagnostic => $"{diagnostic.Code}: {diagnostic.Message}"));
-        throw new InvalidOperationException($"{selection} Task Query failed: {diagnostics}");
     }
 
     private static void ReconcileTaskCollection(
@@ -343,22 +331,6 @@ public partial class MyDayViewModel : ObservableObject
     /// </list>
     /// </summary>
     public event Action? Refreshed;
-
-    /// <summary>
-    /// A task is "recently completed today" if it's done, was completed today, AND was on
-    /// My Day today (via persisted my_day flag for today, OR was due-today/overdue when completed).
-    /// We intentionally don't filter by dismiss-flag — completing a task takes precedence.
-    /// </summary>
-    private bool IsRecentlyCompleted(GlassworkTask t)
-    {
-        if (t.Status != GlassworkTask.Statuses.Done) return false;
-        if (!t.CompletedAt.HasValue) return false;
-        if (t.CompletedAt.Value.Date != System.DateTime.Today) return false;
-        // Was-on-MyDay-today check: real my_day flag set to today, OR due-today/overdue.
-        var realMyDay = t.MyDay.HasValue && t.MyDay.Value.Date == System.DateTime.Today;
-        var virtualDueToday = t.Due.HasValue && t.Due.Value.Date <= System.DateTime.Today;
-        return realMyDay || virtualDueToday;
-    }
 
     [RelayCommand]
     public void AddToMyDay(GlassworkTask? task)
@@ -579,6 +551,8 @@ public partial class MyDayViewModel : ObservableObject
     private void FinishMutation(List<string> failures)
     {
         ErrorMessage = failures.Count == 0 ? null : string.Join(" ", failures);
+        // The host reads dismissals from the UI state file, not from this process's memory.
+        if (_snapshotSource is not null) _uiState?.Save();
         Refresh();
     }
 
