@@ -1,0 +1,63 @@
+{
+  "name": "My Day dismissal of a due-only task through the shared host",
+  "startUri": "glasswork://myday",
+  "tasks": [
+    {
+      "id": "vv-dismiss-due",
+      "title": "Overdue task to dismiss",
+      "description": "Surfaced only by its due date. Dismissing it is DevBox-local UI State; the Task file is not rewritten.",
+      "status": "todo",
+      "due": "yesterday"
+    },
+    {
+      "id": "vv-dismiss-keep",
+      "title": "Pinned task that stays",
+      "status": "todo",
+      "priority": "medium",
+      "myDay": "today"
+    }
+  ],
+  "actions": [
+    {
+      "type": "select",
+      "automationId": "NavMyDay",
+      "timeoutMilliseconds": 10000
+    },
+    {
+      "type": "wait-for",
+      "name": "Overdue task to dismiss",
+      "timeoutMilliseconds": 15000
+    },
+    {
+      "type": "wait-for",
+      "name": "Pinned task that stays",
+      "timeoutMilliseconds": 15000
+    },
+    {
+      "type": "invoke",
+      "name": "Remove Overdue task to dismiss from My Day",
+      "timeoutMilliseconds": 10000
+    },
+    {
+      "type": "assert-not-present",
+      "name": "Overdue task to dismiss",
+      "timeoutMilliseconds": 15000
+    },
+    {
+      "type": "wait-for",
+      "name": "Pinned task that stays",
+      "timeoutMilliseconds": 10000
+    },
+    {
+      "type": "assert-hidden",
+      "automationId": "MyDayError",
+      "timeoutMilliseconds": 3000
+    }
+  ],
+  "captures": [
+    {
+      "name": "myday-host-dismissed-due-only",
+      "waitMilliseconds": 1200
+    }
+  ]
+}
