@@ -1,4 +1,5 @@
 using Glasswork.Core.Host;
+using Glasswork.Host;
 
 namespace Glasswork.Tests.Host;
 
@@ -44,5 +45,306 @@ public sealed class SharedHostDismissalTests
         var fresh = await reconnected.GetMyDayAsync(CancellationToken.None);
         CollectionAssert.AreEqual(new[] { "anchor" }, fresh.Today.Select(r => r.TaskId).ToArray());
         CollectionAssert.AreEqual(before, File.ReadAllBytes(taskFile));
+    }
+
+    private sealed class NeverLauncher : IHostLauncher
+    {
+        public void Start(HostEndpoint endpoint) { }
+    }
+
+    private sealed class ManualClock(DateTimeOffset start) : TimeProvider
+    {
+        private DateTimeOffset _now = start;
+        public override DateTimeOffset GetUtcNow() => _now;
+        public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc;
+        public void Advance(TimeSpan by) => _now += by;
+    }
+
+    private sealed class RunningHost(HostServer server, Task run) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            await server.DisposeAsync();
+            await run;
+        }
+    }
+
+    private static RunningHost StartHost(HostTestHarness h, ManualClock clock, string? interruptAt = null)
+    {
+        var server = new HostServer(new HostServerOptions(
+            h.VaultRoot, h.UiStatePath, TimeSpan.FromMinutes(5), TimeSpan.FromMilliseconds(50), clock,
+            interruptAt is null ? null : point => { if (point == interruptAt) throw new HostInterruptedException(point); }));
+        return new RunningHost(server, server.RunAsync(CancellationToken.None));
+    }
+
+    private static ManualClock ClockFor(HostTestHarness h) =>
+        new(new DateTimeOffset(h.Today.ToDateTime(new TimeOnly(12, 0)), TimeSpan.Zero));
+
+    private static IHostSession OpenSession(HostTestHarness h, string role = "native") =>
+        new PipeHostClient(h.Endpoint, new NeverLauncher()).Open(new HostClientInfo(role, "test"));
+
+    private static async Task WaitLiveAsync(IHostSession session) =>
+        Assert.IsTrue(await HostTestHarness.WaitUntilAsync(() => session.State == HostConnectionState.Live));
+
+    private string ReadUiState(HostTestHarness h) => File.ReadAllText(h.UiStatePath);
+
+    private static void SeedUnrelatedUiState(HostTestHarness h) =>
+        File.WriteAllText(h.UiStatePath, "{\"unrelated.key\":\"keep-me\",\"view.sort\":42}");
+
+    private static void AssertUnrelatedUiStatePreserved(HostTestHarness h)
+    {
+        var text = File.ReadAllText(h.UiStatePath);
+        StringAssert.Contains(text, "keep-me");
+        StringAssert.Contains(text, "view.sort");
+    }
+
+    [TestMethod]
+    public async Task PinnedAndDueRemoval_ClearsThePinAndDismissesBeforeReportingSuccess()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("pinned-due", "Pinned and due", due: h.D(-1), myDay: h.D(0), body: "Keep this body.");
+        SeedUnrelatedUiState(h);
+        await using var host = StartHost(h, ClockFor(h));
+        await using var session = OpenSession(h);
+        await WaitLiveAsync(session);
+        var view = await session.GetMyDayAsync(CancellationToken.None);
+
+        var outcome = await session.RemoveFromMyDayAsync(Remove(view, "pinned-due"), CancellationToken.None);
+
+        Assert.AreEqual(CommandStatus.Committed, outcome.Status);
+        var file = File.ReadAllText(Path.Combine(h.TodoPath, "pinned-due.md"));
+        Assert.DoesNotContain("my_day", file);
+        StringAssert.Contains(file, "Keep this body.");
+        StringAssert.Contains(file, "due:");
+        StringAssert.Contains(ReadUiState(h), $"dismissed.{h.D(0)}.pinned-due");
+        AssertUnrelatedUiStatePreserved(h);
+        CollectionAssert.DoesNotContain(
+            outcome.Snapshot!.Today.Select(r => r.TaskId).ToArray(), "pinned-due");
+    }
+
+    [TestMethod]
+    public async Task InterruptionBetweenStores_IsNotReportedAsSuccessAndRecoversWhenStateStillMatches()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("pinned-due", "Pinned and due", due: h.D(-1), myDay: h.D(0));
+        h.WriteTask("anchor", "Anchor", myDay: h.D(0));
+        SeedUnrelatedUiState(h);
+        var clock = ClockFor(h);
+        var host = StartHost(h, clock, interruptAt: "pin-cleared");
+        await using var session = OpenSession(h);
+        await WaitLiveAsync(session);
+        var view = await session.GetMyDayAsync(CancellationToken.None);
+        var command = Remove(view, "pinned-due");
+
+        await Assert.ThrowsExactlyAsync<HostUnavailableException>(
+            () => session.RemoveFromMyDayAsync(command, CancellationToken.None));
+        await host.DisposeAsync();
+        Assert.DoesNotContain("my_day", File.ReadAllText(Path.Combine(h.TodoPath, "pinned-due.md")));
+        Assert.DoesNotContain("dismissed.", ReadUiState(h), "The dismissal was never saved.");
+
+        await using var restarted = StartHost(h, clock);
+        await WaitLiveAsync(session);
+        var outcome = await session.GetCommandOutcomeAsync(command.CommandId, CancellationToken.None);
+
+        Assert.AreEqual(CommandStatus.Committed, outcome.Status);
+        StringAssert.Contains(ReadUiState(h), $"dismissed.{h.D(0)}.pinned-due");
+        AssertUnrelatedUiStatePreserved(h);
+        var fresh = await session.GetMyDayAsync(CancellationToken.None);
+        CollectionAssert.AreEqual(new[] { "anchor" }, fresh.Today.Select(r => r.TaskId).ToArray());
+    }
+
+    [TestMethod]
+    public async Task InterruptionBeforeAnyStoreChanges_ThenAnEditToTheTask_RecoversAsAConflictWithoutOverwriting()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("pinned-due", "Pinned and due", due: h.D(-1), myDay: h.D(0));
+        SeedUnrelatedUiState(h);
+        var clock = ClockFor(h);
+        var host = StartHost(h, clock, interruptAt: "intent-saved");
+        await using var session = OpenSession(h);
+        await WaitLiveAsync(session);
+        var view = await session.GetMyDayAsync(CancellationToken.None);
+        var command = Remove(view, "pinned-due");
+        await Assert.ThrowsExactlyAsync<HostUnavailableException>(
+            () => session.RemoveFromMyDayAsync(command, CancellationToken.None));
+        await host.DisposeAsync();
+
+        h.WriteTask("pinned-due", "Edited elsewhere meanwhile", due: h.D(-1), myDay: h.D(0));
+        var editedBytes = File.ReadAllBytes(Path.Combine(h.TodoPath, "pinned-due.md"));
+
+        await using var restarted = StartHost(h, clock);
+        await WaitLiveAsync(session);
+        var outcome = await session.GetCommandOutcomeAsync(command.CommandId, CancellationToken.None);
+
+        Assert.AreEqual(CommandStatus.Conflict, outcome.Status);
+        CollectionAssert.AreEqual(editedBytes, File.ReadAllBytes(Path.Combine(h.TodoPath, "pinned-due.md")));
+        Assert.DoesNotContain("dismissed.", ReadUiState(h));
+        AssertUnrelatedUiStatePreserved(h);
+        var fresh = await session.GetMyDayAsync(CancellationToken.None);
+        Assert.AreEqual("Edited elsewhere meanwhile", fresh.Today.Single(r => r.TaskId == "pinned-due").Title);
+    }
+
+    [TestMethod]
+    public async Task InterruptionAcrossMidnight_RecoversAsAConflictAndNeverDismissesAnotherDay()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("pinned-due", "Pinned and due", due: h.D(-1), myDay: h.D(0));
+        SeedUnrelatedUiState(h);
+        var clock = ClockFor(h);
+        var host = StartHost(h, clock, interruptAt: "intent-saved");
+        await using var session = OpenSession(h);
+        await WaitLiveAsync(session);
+        var view = await session.GetMyDayAsync(CancellationToken.None);
+        var command = Remove(view, "pinned-due");
+        await Assert.ThrowsExactlyAsync<HostUnavailableException>(
+            () => session.RemoveFromMyDayAsync(command, CancellationToken.None));
+        await host.DisposeAsync();
+        var before = File.ReadAllBytes(Path.Combine(h.TodoPath, "pinned-due.md"));
+
+        clock.Advance(TimeSpan.FromDays(1));
+        await using var restarted = StartHost(h, clock);
+        await WaitLiveAsync(session);
+        var outcome = await session.GetCommandOutcomeAsync(command.CommandId, CancellationToken.None);
+
+        Assert.AreEqual(CommandStatus.Conflict, outcome.Status);
+        CollectionAssert.AreEqual(before, File.ReadAllBytes(Path.Combine(h.TodoPath, "pinned-due.md")));
+        Assert.DoesNotContain("dismissed.", ReadUiState(h));
+        AssertUnrelatedUiStatePreserved(h);
+        var fresh = await session.GetMyDayAsync(CancellationToken.None);
+        Assert.AreEqual(h.Today.AddDays(1).ToString("yyyy-MM-dd"), fresh.LocalDay);
+    }
+
+    [TestMethod]
+    public async Task ARemovalFromAViewOfAnEarlierDay_IsAConflictAndChangesNothing()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("due-only", "Due yesterday", due: h.D(-1));
+        var clock = ClockFor(h);
+        await using var host = StartHost(h, clock);
+        await using var session = OpenSession(h);
+        await WaitLiveAsync(session);
+        var view = await session.GetMyDayAsync(CancellationToken.None);
+        clock.Advance(TimeSpan.FromDays(1));
+
+        var outcome = await session.RemoveFromMyDayAsync(Remove(view, "due-only"), CancellationToken.None);
+
+        Assert.AreEqual(CommandStatus.Conflict, outcome.Status);
+        Assert.DoesNotContain("dismissed.", ReadUiState(h));
+    }
+
+    [TestMethod]
+    public async Task StaleTargetRevision_ForAPinnedTask_IsAConflictAndKeepsTheNewerContent()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("pinned", "Pinned", myDay: h.D(0), body: "v1");
+        await using var host = StartHost(h, ClockFor(h));
+        await using var session = OpenSession(h);
+        await WaitLiveAsync(session);
+        var view = await session.GetMyDayAsync(CancellationToken.None);
+        h.WriteTask("pinned", "Pinned", myDay: h.D(0), body: "v2 newer");
+
+        var outcome = await session.RemoveFromMyDayAsync(Remove(view, "pinned"), CancellationToken.None);
+
+        Assert.AreEqual(CommandStatus.Conflict, outcome.Status);
+        StringAssert.Contains(File.ReadAllText(Path.Combine(h.TodoPath, "pinned.md")), "v2 newer");
+        StringAssert.Contains(File.ReadAllText(Path.Combine(h.TodoPath, "pinned.md")), "my_day");
+        Assert.DoesNotContain("dismissed.", ReadUiState(h));
+    }
+
+    [TestMethod]
+    public async Task ResubmittingACommandAfterALostReply_ReturnsTheRecordedOutcomeWithoutRepeatingIt()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("pinned-due", "Pinned and due", due: h.D(-1), myDay: h.D(0));
+        await using var host = StartHost(h, ClockFor(h));
+        await using var session = OpenSession(h);
+        await WaitLiveAsync(session);
+        var view = await session.GetMyDayAsync(CancellationToken.None);
+        var command = Remove(view, "pinned-due");
+        var first = await session.RemoveFromMyDayAsync(command, CancellationToken.None);
+        var bytes = File.ReadAllBytes(Path.Combine(h.TodoPath, "pinned-due.md"));
+
+        var again = await session.RemoveFromMyDayAsync(command, CancellationToken.None);
+
+        Assert.AreEqual(CommandStatus.Committed, first.Status);
+        Assert.AreEqual(CommandStatus.Committed, again.Status);
+        Assert.IsTrue(again.Replayed);
+        CollectionAssert.AreEqual(bytes, File.ReadAllBytes(Path.Combine(h.TodoPath, "pinned-due.md")));
+        Assert.AreEqual(CommandStatus.Unknown,
+            (await session.GetCommandOutcomeAsync("never-sent", CancellationToken.None)).Status);
+    }
+
+    [TestMethod]
+    public async Task RemovingAPbiGroup_DismissesTheContainerAndItsChildrenTogether()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("pbi", "Container PBI", type: "pbi", due: h.D(0));
+        h.WriteTask("child", "Child under PBI", parent: "pbi", myDay: h.D(0));
+        h.WriteTask("other", "Other", myDay: h.D(0));
+        await using var host = StartHost(h, ClockFor(h));
+        await using var session = OpenSession(h);
+        await WaitLiveAsync(session);
+        var view = await session.GetMyDayAsync(CancellationToken.None);
+        var group = view.Today.Single(r => r.TaskId == "pbi");
+        var targets = group.Children!.Select(c => new RemovalTarget(c.TaskId, c.ResourceRevision))
+            .Append(new RemovalTarget("pbi", group.ResourceRevision)).ToList();
+
+        var outcome = await session.RemoveFromMyDayAsync(
+            new RemoveFromMyDayCommand("group-1", view.LocalDay, targets), CancellationToken.None);
+
+        Assert.AreEqual(CommandStatus.Committed, outcome.Status);
+        CollectionAssert.AreEqual(new[] { "other" }, outcome.Snapshot!.Today.Select(r => r.TaskId).ToArray());
+    }
+
+    [TestMethod]
+    public async Task WhileDisconnected_WritesAreRejectedNotQueued_AndReconnectCatchesUpBeforeWritesResume()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("due-only", "Due yesterday", due: h.D(-1));
+        var clock = ClockFor(h);
+        var host = StartHost(h, clock);
+        await using var session = OpenSession(h);
+        var seen = new List<MyDaySnapshot>();
+        session.Changed += (_, s) => { lock (seen) seen.Add(s); };
+        await WaitLiveAsync(session);
+        var view = await session.GetMyDayAsync(CancellationToken.None);
+        var command = Remove(view, "due-only");
+        await host.DisposeAsync();
+        Assert.IsTrue(await HostTestHarness.WaitUntilAsync(() => session.State == HostConnectionState.Stale));
+        h.WriteTask("missed", "Added while disconnected", myDay: h.D(0));
+
+        await Assert.ThrowsExactlyAsync<HostUnavailableException>(
+            () => session.RemoveFromMyDayAsync(command, CancellationToken.None));
+
+        await using var restarted = StartHost(h, clock);
+        await WaitLiveAsync(session);
+        Assert.IsTrue(await HostTestHarness.WaitUntilAsync(() =>
+        {
+            lock (seen) return seen[^1].Today.Any(r => r.TaskId == "missed");
+        }), "Reconnect must deliver a fresh snapshot with the missed change.");
+        var fresh = await session.GetMyDayAsync(CancellationToken.None);
+        CollectionAssert.AreEquivalent(new[] { "due-only", "missed" }, fresh.Today.Select(r => r.TaskId).ToArray());
+        Assert.DoesNotContain("dismissed.", ReadUiState(h), "The rejected write must not have been queued.");
+    }
+
+    [TestMethod]
+    public async Task AnExternalDismissalAndItsUndo_ReachClientsThroughTheUiStateWatcher()
+    {
+        await using var h = new HostTestHarness();
+        h.WriteTask("due-only", "Due yesterday", due: h.D(-1));
+        await using var host = StartHost(h, ClockFor(h));
+        await using var session = OpenSession(h);
+        var seen = new List<MyDaySnapshot>();
+        session.Changed += (_, s) => { lock (seen) seen.Add(s); };
+        await WaitLiveAsync(session);
+
+        h.SetDismissed("due-only", h.Today);
+        Assert.IsTrue(await HostTestHarness.WaitUntilAsync(() => Lacks(seen, "due-only")));
+
+        h.SetDismissed("due-only", h.Today, dismissed: false);
+        Assert.IsTrue(await HostTestHarness.WaitUntilAsync(() =>
+        {
+            lock (seen) return seen[^1].Today.Any(r => r.TaskId == "due-only");
+        }));
     }
 }
