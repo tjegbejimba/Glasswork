@@ -14,9 +14,9 @@ if (args.Contains("--version"))
 }
 
 var mode = args.FirstOrDefault();
-if (mode is not ("serve" or "bridge" or "detail" or "complete"))
+if (mode is not ("serve" or "bridge" or "detail" or "complete" or "drain"))
 {
-    Console.Error.WriteLine("usage: glasswork-host <serve|bridge|detail|complete> --vault <root> --ui-state-path <file> [--idle-timeout-ms <ms>] [--task-id <id>]");
+    Console.Error.WriteLine("usage: glasswork-host <serve|bridge|detail|complete> --vault <root> --ui-state-path <file> [--idle-timeout-ms <ms>] [--task-id <id>]\n       glasswork-host drain --install-dir <dir> [--timeout-ms <ms>]");
     return 2;
 }
 
@@ -25,6 +25,11 @@ string? Arg(string name)
     var i = Array.IndexOf(args, name);
     return i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
 }
+
+var runtimeDir = Arg("--runtime-dir") ?? HostRuntimeDirectory.Default;
+
+if (mode == "drain")
+    return await RunDrainAsync(runtimeDir, Arg("--install-dir"), int.TryParse(Arg("--timeout-ms"), out var drainMs) ? drainMs : 30_000);
 
 var vault = Arg("--vault");
 var uiState = Arg("--ui-state-path");
@@ -35,6 +40,21 @@ if (string.IsNullOrWhiteSpace(vault) || string.IsNullOrWhiteSpace(uiState))
 }
 
 var idle = int.TryParse(Arg("--idle-timeout-ms"), out var idleMs) ? idleMs : 10_000;
+
+// While an updater is replacing the install directory nothing may start from it: a new host
+// or bridge here would lock the binaries the updater is about to move.
+if (mode is "serve" or "bridge" && HostRuntimeDirectory.IsUpdateInProgress(runtimeDir))
+{
+    if (mode == "bridge")
+    {
+        Console.Out.WriteLine(JsonSerializer.Serialize(
+            new { type = "state", state = nameof(HostConnectionState.Updating), reason = "Glasswork is updating." }, HostProtocol.Json));
+        return 0;
+    }
+
+    Console.Error.WriteLine("Glasswork is updating; the host was not started.");
+    return 3;
+}
 
 if (mode == "bridge")
     return await RunBridgeAsync(vault, uiState, idle);
@@ -65,8 +85,72 @@ if (mode == "complete")
 var rollover = int.TryParse(Arg("--rollover-poll-ms"), out var rolloverMs) ? rolloverMs : 30_000;
 await using var server = new HostServer(new HostServerOptions(
     vault, uiState, TimeSpan.FromMilliseconds(idle), TimeSpan.FromMilliseconds(rollover), TimeProvider.System));
+using var registration = HostRuntimeDirectory.Register(
+    runtimeDir, new RegisteredHost(Environment.ProcessId, vault, uiState, AppContext.BaseDirectory));
 await server.RunAsync(CancellationToken.None);
 return 0;
+
+// Updater entry point: drains every registered host running from --install-dir, then waits for
+// those processes to exit. Never kills anything, so an accepted write is never cut off.
+static async Task<int> RunDrainAsync(string runtimeDir, string? installDir, int timeoutMs)
+{
+    static int Report(bool drained, string message, int code)
+    {
+        Console.Out.WriteLine(JsonSerializer.Serialize(new { type = "drain", drained, message }, HostProtocol.Json));
+        return code;
+    }
+
+    if (string.IsNullOrWhiteSpace(installDir))
+    {
+        Console.Error.WriteLine("drain requires --install-dir.");
+        return 2;
+    }
+
+    var hosts = HostRuntimeDirectory.ListLive(runtimeDir)
+        .Where(h => HostRuntimeDirectory.IsUnder(h.BaseDirectory, installDir)).ToList();
+    var timeout = TimeSpan.FromMilliseconds(timeoutMs);
+    var deadline = DateTime.UtcNow + timeout;
+    foreach (var host in hosts)
+    {
+        await using var session = new PipeHostClient(new HostEndpoint(host.VaultRoot, host.UiStatePath), new NoLauncher())
+            .Open(new HostClientInfo("updater", Assembly.GetEntryAssembly()?.GetName().Version?.ToString() ?? "0.0.0"));
+        try
+        {
+            while (session.State is not (HostConnectionState.Live or HostConnectionState.Updating))
+            {
+                if (DateTime.UtcNow >= deadline || !HostRuntimeDirectory.IsRunning(host.ProcessId))
+                    break;
+                await Task.Delay(50);
+            }
+
+            if (HostRuntimeDirectory.IsRunning(host.ProcessId))
+            {
+                var remaining = deadline - DateTime.UtcNow;
+                if (remaining <= TimeSpan.Zero)
+                    return Report(false, $"Glasswork host {host.ProcessId} did not become reachable to drain within {timeoutMs} ms.", 1);
+                var outcome = await session.DrainAsync(remaining, CancellationToken.None);
+                if (!outcome.Drained)
+                    return Report(false, $"Glasswork host {host.ProcessId} did not drain: {outcome.Message}", 1);
+            }
+        }
+        catch (HostUnavailableException ex)
+        {
+            return Report(false, $"Glasswork host {host.ProcessId} could not be drained: {ex.Message}", 1);
+        }
+    }
+
+    foreach (var host in hosts)
+    {
+        while (HostRuntimeDirectory.IsRunning(host.ProcessId))
+        {
+            if (DateTime.UtcNow >= deadline)
+                return Report(false, $"Glasswork host {host.ProcessId} drained but did not exit within {timeoutMs} ms.", 1);
+            await Task.Delay(50);
+        }
+    }
+
+    return Report(true, hosts.Count == 0 ? "No Glasswork host was running." : $"Drained {hosts.Count} Glasswork host(s).", 0);
+}
 
 // One-shot completion for Rex's completion key. Prints one "completion" line with the host's
 // outcome, or a "completionError" line when the outcome is unknown. Re-running with the same
@@ -155,7 +239,13 @@ static async Task<int> RunBridgeAsync(string vault, string uiState, int idleTime
     }
 
     session.Changed += (_, snapshot) => Emit(new { type = "snapshot", snapshot });
-    session.StateChanged += (_, state) => Emit(new { type = "state", state = state.ToString(), reason = session.IncompatibleReason });
+    session.StateChanged += (_, state) =>
+    {
+        Emit(new { type = "state", state = state.ToString(), reason = session.IncompatibleReason });
+        // Leave so the updater can replace this executable; Rex restarts the bridge afterwards and
+        // the new session takes a fresh snapshot.
+        if (state == HostConnectionState.Updating) Environment.Exit(0);
+    };
     Emit(new { type = "state", state = session.State.ToString(), reason = session.IncompatibleReason });
 
     session.TaskDetailChanged += (_, detail) => Emit(new { type = "detail", detail });
@@ -225,4 +315,9 @@ static async Task<int> RunBridgeAsync(string vault, string uiState, int idleTime
     }
 
     return 0;
+}
+// The updater only talks to hosts that are already running; it must never start one.
+internal sealed class NoLauncher : IHostLauncher
+{
+    public void Start(HostEndpoint endpoint) { }
 }
