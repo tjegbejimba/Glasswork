@@ -30,10 +30,12 @@ public sealed class JsonFileUiStateService : IUiStateService
     private readonly HashSet<string> _dirtyKeys = new();
     private readonly HashSet<string> _deletedKeys = new();
     private readonly object _lock = new();
+    private (long Ticks, long Length) _stamp;
 
     public JsonFileUiStateService(string filePath)
     {
         _filePath = filePath ?? throw new ArgumentNullException(nameof(filePath));
+        _stamp = Stamp(_filePath);
         _state = Load(_filePath);
     }
 
@@ -47,6 +49,7 @@ public sealed class JsonFileUiStateService : IUiStateService
     {
         lock (_lock)
         {
+            RefreshFromDisk();
             if (!_state.TryGetValue(key, out var element)) return default;
             try { return element.Deserialize<T>(); }
             catch (JsonException) { return default; }
@@ -126,6 +129,9 @@ public sealed class JsonFileUiStateService : IUiStateService
                 var tmp = _filePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 File.WriteAllText(tmp, json);
                 ReplaceWithRetry(tmp, _filePath);
+                _stamp = Stamp(_filePath);
+                _state.Clear();
+                foreach (var (key, value) in diskState) _state[key] = value;
 
                 // Clear dirty tracking after successful save
                 _dirtyKeys.Clear();
@@ -236,20 +242,55 @@ public sealed class JsonFileUiStateService : IUiStateService
         }
     }
 
-    private static Dictionary<string, JsonElement> Load(string filePath)
+    private static Dictionary<string, JsonElement> Load(string filePath) =>
+        ReadDisk(filePath) ?? new Dictionary<string, JsonElement>();
+
+    private static (long Ticks, long Length) Stamp(string filePath)
+    {
+        try
+        {
+            var info = new FileInfo(filePath);
+            return info.Exists ? (info.LastWriteTimeUtc.Ticks, info.Length) : (0, -1);
+        }
+        catch (IOException) { return (0, -1); }
+    }
+
+    // Another process (the shared host) may have saved since this instance last looked. Adopt its
+    // keys, but never override a key this instance has changed and not yet saved.
+    private void RefreshFromDisk()
+    {
+        var stamp = Stamp(_filePath);
+        if (stamp == _stamp) return;
+        var disk = ReadDisk(_filePath);
+        if (disk is null) return;
+        _stamp = stamp;
+
+        foreach (var key in _state.Keys.ToList())
+        {
+            if (!disk.ContainsKey(key) && !_dirtyKeys.Contains(key))
+                _state.Remove(key);
+        }
+        foreach (var (key, value) in disk)
+        {
+            if (!_dirtyKeys.Contains(key) && !_deletedKeys.Contains(key))
+                _state[key] = value;
+        }
+    }
+
+    private static Dictionary<string, JsonElement>? ReadDisk(string filePath)
     {
         if (!File.Exists(filePath)) return new Dictionary<string, JsonElement>();
         try
         {
             var json = File.ReadAllText(filePath);
             if (string.IsNullOrWhiteSpace(json)) return new Dictionary<string, JsonElement>();
-            var dict = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json);
-            return dict ?? new Dictionary<string, JsonElement>();
+            return JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json)
+                ?? new Dictionary<string, JsonElement>();
         }
         catch (Exception)
         {
-            // Corrupt file — start fresh rather than crash on launch.
-            return new Dictionary<string, JsonElement>();
+            // Corrupt or mid-write file: callers decide whether to start fresh or keep memory.
+            return null;
         }
     }
 }
