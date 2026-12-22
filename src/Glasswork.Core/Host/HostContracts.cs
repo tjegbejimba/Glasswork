@@ -70,7 +70,48 @@ public enum CommandStatus
     Failed,
     /// <summary>The host has no record of this command.</summary>
     Unknown,
+    /// <summary>
+    /// The exact Subtask is provably already done (for example another client completed it).
+    /// Nothing was written by this command.
+    /// </summary>
+    AlreadyDone,
+    /// <summary>The Task or the Subtask no longer exists. Nothing was written.</summary>
+    NotFound,
+    /// <summary>
+    /// The Task changed and the Subtask can no longer be identified without guessing (for
+    /// example identical titles). Nothing was written; the user must act again on a fresh view.
+    /// </summary>
+    Ambiguous,
+    /// <summary>The host understood the request but the Task or Subtask cannot be completed.</summary>
+    Rejected,
 }
+
+/// <summary>
+/// One Subtask as displayed at a Task's Resource Revision. <see cref="Index"/> is its position
+/// in the Task's full Subtask list at that revision, and <see cref="TextCount"/> how many
+/// Subtasks share its exact title then. The index is only meaningful together with the
+/// revision; it is never an identity on its own.
+/// </summary>
+public sealed record SubtaskTarget(int Index, string Text, int TextCount, string Status, bool IsCompleted);
+
+/// <summary>
+/// Mark the exact <see cref="Target"/> Subtask done (never toggle) while the Task is still at
+/// <see cref="ObservedRevision"/>. <see cref="CommandId"/> is the mutation ID: resubmitting the
+/// identical command after an uncertain outcome never repeats or reverses the completion.
+/// </summary>
+public sealed record CompleteSubtaskCommand(
+    string CommandId,
+    string TaskId,
+    string ObservedRevision,
+    SubtaskTarget Target);
+
+public sealed record SubtaskCompletionOutcome(
+    string CommandId,
+    CommandStatus Status,
+    bool Replayed,
+    string? Message,
+    TaskDetailSnapshot? Detail,
+    MyDaySnapshot? Snapshot);
 
 public sealed record TargetOutcome(string TaskId, CommandStatus Status, string? Message);
 
@@ -104,7 +145,8 @@ public sealed record TaskDetailSnapshot(
     bool InMyDay,
     bool IsWritable,
     string? ResourceRevision,
-    TaskDetailProjection? Projection);
+    TaskDetailProjection? Projection,
+    IReadOnlyList<SubtaskTarget>? Subtasks = null);
 
 public enum HostConnectionState
 {
@@ -165,6 +207,14 @@ public interface IHostSession : IMyDaySnapshotSource, IAsyncDisposable
 
     /// <summary>What the host recorded for a command id, or <see cref="CommandStatus.Unknown"/>.</summary>
     Task<CommandOutcome> GetCommandOutcomeAsync(string commandId, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Completes one Subtask through the host's managed write path. Same write rules as
+    /// <see cref="RemoveFromMyDayAsync"/>: only a live session writes, nothing is queued, and a
+    /// <see cref="HostUnavailableException"/> mid-command means "outcome unknown". Reconcile by
+    /// resubmitting the identical command: the host replays the recorded result by command id.
+    /// </summary>
+    Task<SubtaskCompletionOutcome> CompleteSubtaskAsync(CompleteSubtaskCommand command, CancellationToken cancellationToken);
 
     /// <summary>Reads one Task's detail without watching it.</summary>
     Task<TaskDetailSnapshot> GetTaskDetailAsync(string taskId, CancellationToken cancellationToken);

@@ -37,6 +37,7 @@ public sealed class HostServer : IAsyncDisposable
     private readonly FileSystemWatcher _uiStateWatcher;
     private readonly Debouncer _recompute;
     private readonly MyDayRemoval _removal;
+    private readonly SubtaskCompletion _completion;
     private readonly TaskDetailProjectionService _detail;
     private MyDaySnapshot? _current;
     private string? _currentFingerprint;
@@ -58,9 +59,11 @@ public sealed class HostServer : IAsyncDisposable
         _index.EnsureLoaded();
         _query = new WarmIndexTaskQuery(_index, new BacklinkIndex());
         _detail = new TaskDetailProjectionService(_vault, index: _index);
+        var mutations = new ResourceMutationService(paths.TaskDirectory, _vault);
+        _completion = new SubtaskCompletion(_vault, mutations);
         _removal = new MyDayRemoval(
             _vault,
-            new ResourceMutationService(paths.TaskDirectory, _vault),
+            mutations,
             options.UiStatePath,
             options.Clock,
             options.Checkpoint);
@@ -226,7 +229,7 @@ public sealed class HostServer : IAsyncDisposable
                         HostProtocol.Minor,
                         HostVersion,
                         Environment.ProcessId,
-                        [HostProtocol.CapabilityMyDayRead, HostProtocol.CapabilityTaskDetailRead]), HostProtocol.Json)));
+                        [HostProtocol.CapabilityMyDayRead, HostProtocol.CapabilityTaskDetailRead, HostProtocol.CapabilitySubtaskComplete]), HostProtocol.Json)));
                     break;
                 case "subscribe":
                 {
@@ -256,6 +259,32 @@ public sealed class HostServer : IAsyncDisposable
                     var snapshot = Publish();
                     await client.SendAsync(Ok(id, JsonSerializer.SerializeToNode(
                         outcome with { Snapshot = snapshot }, HostProtocol.Json)));
+                    break;
+                }
+                case "completeSubtask":
+                {
+                    var command = request["command"].Deserialize<CompleteSubtaskCommand>(HostProtocol.Json)
+                        ?? throw new JsonException("Missing command.");
+                    var result = _completion.Execute(command);
+                    if (result.Wrote)
+                    {
+                        try { _index.OnFileChangedOnDisk(command.TaskId); }
+                        catch { Volatile.Write(ref _needsRehydrate, 1); }
+                        // Simulates losing the acknowledgement of an already committed write.
+                        _options.Checkpoint?.Invoke("subtask-committed");
+                    }
+                    else if (result.Status is not CommandStatus.Committed)
+                    {
+                        // A refusal means disk moved on; reread so the reply carries the truth.
+                        try { _index.OnFileChangedOnDisk(command.TaskId); }
+                        catch { Volatile.Write(ref _needsRehydrate, 1); }
+                    }
+                    // Publish after the commit so peers see it before the caller's acknowledgement.
+                    var day = Publish();
+                    var outcome = new SubtaskCompletionOutcome(
+                        command.CommandId, result.Status, result.Replayed, result.Message,
+                        BuildDetail(command.TaskId, day), day);
+                    await client.SendAsync(Ok(id, JsonSerializer.SerializeToNode(outcome, HostProtocol.Json)));
                     break;
                 }
                 case "getCommandOutcome":
@@ -376,7 +405,8 @@ public sealed class HostServer : IAsyncDisposable
         var projection = _detail.Build(task, includeArtifacts: false);
         return new TaskDetailSnapshot(
             taskId, TaskDetailAvailability.Readable, null, inMyDay,
-            !projection.Visibility.IsReadOnly, projection.ResourceRevision, projection);
+            !projection.Visibility.IsReadOnly, projection.ResourceRevision, projection,
+            SubtaskCompletion.Targets(task));
     }
 
     private static bool ContainsTask(IReadOnlyList<MyDayRow> rows, string taskId) =>

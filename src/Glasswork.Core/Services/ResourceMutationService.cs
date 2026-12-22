@@ -666,6 +666,48 @@ public sealed partial class ResourceMutationService
             });
     }
 
+    /// <summary>Returned by <see cref="CompleteSubtask"/> when the Subtask at the index is not the one the caller meant.</summary>
+    public const string SubtaskTargetMismatchError = "The Subtask at that position is not the one that was displayed.";
+
+    /// <summary>
+    /// Marks one Subtask done (never a toggle). The caller's expected title must match the
+    /// Subtask at <paramref name="subtaskIndex"/> in the Task as it stands at
+    /// <paramref name="ifRevision"/>, so a row number alone can never select the Subtask. A
+    /// Subtask that is already done commits nothing and reports <c>no_op</c>.
+    /// </summary>
+    public ResourceMutationOutcome CompleteSubtask(
+        string? mutationId,
+        string? taskId,
+        string? ifRevision,
+        int subtaskIndex,
+        string expectedText)
+    {
+        ArgumentNullException.ThrowIfNull(expectedText);
+        var request = JsonSerializer.SerializeToElement(new { subtask_index = subtaskIndex, expected_text = expectedText });
+        return TransactSingleTaskOperation(
+            mutationId,
+            taskId,
+            ifRevision,
+            "complete_subtask",
+            request,
+            task =>
+            {
+                TaskService.EnsureCanMutate(task);
+                if (subtaskIndex < 0
+                    || subtaskIndex >= task.Subtasks.Count
+                    || !string.Equals(task.Subtasks[subtaskIndex].Text, expectedText, StringComparison.Ordinal))
+                    return SubtaskTargetMismatchError;
+                var subtask = task.Subtasks[subtaskIndex];
+                if (subtask.Status == "dropped")
+                    return "A dropped Subtask cannot be completed.";
+                if (subtask.IsEffectivelyDone) return null;
+                if (subtask.Status is not null) subtask.Status = "done";
+                subtask.IsCompleted = true;
+                subtask.Metadata.Remove("blocker");
+                return null;
+            });
+    }
+
     private ResourceMutationOutcome TransactSingleTaskOperation(
         string? mutationId,
         string? taskId,
