@@ -15,18 +15,22 @@ $AppProject = Join-Path $RepoRoot "src\Glasswork.App"
 
 Write-Host "=== Glasswork Publish ===" -ForegroundColor Cyan
 
-# 1. Kill any running instance
-$procs = Get-Process -Name Glasswork -ErrorAction SilentlyContinue
+# 1. Stop the app, then drain the shared host (never kill it: an accepted write must finish)
+. (Join-Path $PSScriptRoot "Publish-SharedHost.ps1")
+$procs = @(Get-Process -Name Glasswork -ErrorAction SilentlyContinue)
 foreach ($p in $procs) {
     Write-Host "Stopping running instance (PID $($p.Id))..."
     Stop-Process -Id $p.Id -Force
 }
 if ($procs) { Start-Sleep 2 }
+Invoke-GlassworkHostDrain -InstallDir $InstallDir
 
 # 2. Publish
 Write-Host "Publishing Release build..."
 dotnet publish $AppProject -c Release -p:Platform=x64 --self-contained -r win-x64 -o $InstallDir
 if ($LASTEXITCODE -ne 0) { throw "Publish failed" }
+
+Publish-GlassworkSharedHost -RepoRoot $RepoRoot -PublishDirectory $InstallDir
 
 # Publish the user-scoped canvas extension beside the app release. The host is
 # self-contained so opening a Task does not depend on the native app process or

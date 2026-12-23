@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <RepositoryCommit Condition="'$(RepositoryCommit)' == ''">local</RepositoryCommit>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="RepositoryCommit" Value="$(RepositoryCommit)" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Glasswork.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Glasswork.Core\Glasswork.Core.csproj" />
+  </ItemGroup>
+</Project>

@@ -234,6 +234,7 @@
                                                       Style="{StaticResource CircleCheckBoxStyle}"
                                                       Click="Subtask_Click"
                                                       VerticalAlignment="Center"
+                                                      AutomationProperties.Name="Toggle done"
                                                       ToolTipService.ToolTip="Toggle done" />
                                             <Button Grid.Column="1"
                                                     Background="Transparent" BorderThickness="0"
@@ -285,7 +286,8 @@
                                                           Style="{StaticResource CircleCheckBoxStyle}"
                                                           Click="Subtask_Click"
                                                           VerticalAlignment="Center"
-                                                          ToolTipService.ToolTip="Toggle done" />
+                                                          AutomationProperties.Name="Toggle done"
+                                                      ToolTipService.ToolTip="Toggle done" />
                                                 <Button Grid.Column="1"
                                                         Background="Transparent" BorderThickness="0"
                                                         Padding="6,4,6,4"
@@ -419,7 +421,8 @@
                                                   Style="{StaticResource CircleCheckBoxStyle}"
                                                   Click="Subtask_Click"
                                                   VerticalAlignment="Center"
-                                                  ToolTipService.ToolTip="Toggle done" />
+                                                  AutomationProperties.Name="Toggle done"
+                                                      ToolTipService.ToolTip="Toggle done" />
                                         <Button Grid.Column="1"
                                                 Background="Transparent" BorderThickness="0"
                                                 Padding="6,4,6,4"

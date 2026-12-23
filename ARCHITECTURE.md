@@ -399,6 +399,49 @@ sessions already using an older build. See ADR 0024.
   by running MCP processes. Existing sessions finish on their original build;
   new sessions resolve the updated command.
 
+### 11. Shared Host
+
+Serves one canonical My Day to native Glasswork and Rex from a single process
+per Vault + UI State pair. See ADR 0029.
+
+- **Owns**: the `Glasswork.Host` process (on-demand, same-user, single instance
+  via a first-instance named pipe, exits after the last client), the My Day
+  snapshot and its revisions, the host protocol/handshake (`Glasswork.Core.Host`:
+  `IGlassworkHostClient`, `IHostSession`, `PipeHostClient`), the `bridge` stdio
+  proxy, and the opt-in `RexAdapter\` files.
+- **Speaks to**: Vault Sync and Index (watches and reads Task files), UI State
+  (dismissals), and Presentation (native My Day consumes it via `App.Host`).
+- **Does not own**: Task prose, UI State storage, or Rex configuration. My Day
+  dismissal/removal is routed here (#635); Task Detail and completion are later slices.
+- **Boundary rule**: native My Day never falls back to reading files directly
+  when the host is unavailable; it shows the session state instead. Other
+  mutations still happen in the native process until later slices route them here.
+- **Dismissal and removal**: `RemoveFromMyDayAsync` is a guarded, idempotent
+  command (`MyDayRemoval`). A due-only dismissal writes only DevBox-local UI
+  State. A pinned removal clears the pin (revision-guarded Task write) and
+  records the dismissal; the host journals a **dismissal intent** beside the UI
+  State file first and reports `Committed` only after both stores persist.
+  Recovery after interruption completes only if the original local day and the
+  expected Task revision still match; otherwise the outcome is an explicit
+  `Conflict` and nothing is overwritten. The host also watches the UI State file
+  so dismissals from any path reach every client. After a missed event a client
+  fetches a fresh snapshot before writes resume; while not Live, writes are
+  rejected (no offline queue).
+
+  **App update handoff** (ADR 0029, protocol minor 3, capability `host.drain`):
+  `Invoke-ReleaseUpdate.ps1` takes the **update lock** (`update.lock` in the host
+  runtime directory, `%LOCALAPPDATA%\Glasswork\host-runtime` or
+  `GLASSWORK_HOST_RUNTIME_DIR`), runs `Glasswork.Host.exe drain`, and moves the
+  install directory only after every registered host has drained and exited.
+  A host drains by refusing new writes, finishing accepted ones, and exiting;
+  on timeout it resumes writes and the updater fails with a clear message and
+  relaunches the old app (never kills mid-write). While the lock is held new
+  hosts and bridges refuse to start; clients show **Updating** (read-only,
+  native drafts kept), retry, then reconcile any uncertain write by its
+  original command ID and take a fresh snapshot before going Live. An
+  incompatible client or host stays read-only with an "update or restart the
+  <client|host>" message; there is no direct-file fallback.
+
 ## Cross-cutting
 
 - **Service locator pattern** — `App.Vault`, `App.Tasks`, `App.Index`,

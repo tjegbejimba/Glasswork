@@ -25,9 +25,10 @@ work in the PR description for local re-verification before merge.
 ## 1. Verify a change
 
 All scripts launch the Debug build with a verification-only AppInstance key and
-an isolated temp Vault + UI-state file, skipping protocol registration and
+an isolated temp Vault + UI-state file + shared-host runtime directory
+(`GLASSWORK_HOST_RUNTIME_DIR`), skipping protocol registration and
 update checks. They never touch the user's installed Glasswork, real Vault,
-normal UI state, or the `glasswork://` handler. Only the spawned dev-build PID
+normal UI state, real host-runtime directory, or the `glasswork://` handler. Only the spawned dev-build PID
 is screenshotted and killed.
 
 - **Generic startup smoke test** (no scenario needed):
@@ -134,6 +135,7 @@ commas allowed.
   "windowHeight": 900,                // optional XAML DIPs; DPI-scaled by runner
   "launchTimeoutSeconds": 20,
   "initialWaitMilliseconds": 800,
+  "holdUpdateLock": false,            // optional: hold update.lock in the isolated host-runtime dir (simulates an app update)
   "tasks": [                          // seeded into the isolated Vault
     { "id": "safe-slug", "title": "...", "status": "todo", "priority": "high",
       "subtasks": [ { "text": "...", "status": "in_progress" } ],

@@ -47,6 +47,7 @@ Describe "Release workflow" {
         $workflow | Should -Not -Match "TestResults\\canvas-host\\diagnostics\\\*\.json"
         $workflow | Should -Not -Match "TestResults\\canvas-host\\diagnostics\\\*\*"
         $workflow | Should -Match "New-ReleasePackage"
+        $workflow | Should -Match "Publish-GlassworkSharedHost"
         $workflow | Should -Match "Resolve-AppPublicationState"
         $workflow | Should -Match "ResumeDraft"
         $workflow | Should -Match "--draft"

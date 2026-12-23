@@ -35,6 +35,31 @@ public class UiStateServiceTests
     }
 
     [TestMethod]
+    public void Get_SeesKeysAnotherInstanceSavedAfterLoad_WithoutOverridingUnsavedLocalEdits()
+    {
+        var path = Path.Combine(NewTempDir(), "ui-state.json");
+        var native = new JsonFileUiStateService(path);
+        native.Set("local.dirty", "mine");
+        native.Remove("local.deleted");
+
+        var host = new JsonFileUiStateService(path);
+        host.Set("my-day.dismissed.2026-01-01.task-1", true);
+        host.Set("local.dirty", "theirs");
+        host.Set("local.deleted", "theirs");
+        host.Save();
+
+        Assert.IsTrue(native.Get<bool>("my-day.dismissed.2026-01-01.task-1"));
+        Assert.AreEqual("mine", native.Get<string>("local.dirty"));
+        Assert.IsNull(native.Get<string>("local.deleted"));
+
+        var removing = new JsonFileUiStateService(path);
+        removing.Remove("my-day.dismissed.2026-01-01.task-1");
+        removing.Save();
+
+        Assert.IsFalse(native.Get<bool>("my-day.dismissed.2026-01-01.task-1"));
+    }
+
+    [TestMethod]
     public void Remove_DeletesKey()
     {
         var dir = NewTempDir();

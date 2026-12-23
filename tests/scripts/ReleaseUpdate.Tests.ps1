@@ -1,4 +1,6 @@
 BeforeAll {
+    # Keep the update lock out of the real user profile for tests that don't pass a directory.
+    $env:GLASSWORK_HOST_RUNTIME_DIR = Join-Path ([System.IO.Path]::GetTempPath()) "glasswork-host-runtime-tests-$([guid]::NewGuid())"
     $scriptRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
     . (Join-Path $scriptRoot "scripts\New-ReleasePackage.ps1")
     . (Join-Path $scriptRoot "scripts\Invoke-ReleaseUpdate.ps1")
@@ -16,6 +18,11 @@ BeforeAll {
         Set-Content -Path (Join-Path $mcpUpdaterDirectory "install-mcp.ps1") -Value "wrapper"
         Set-Content -Path (Join-Path $mcpUpdaterDirectory "Install-McpTool.ps1") -Value "installer"
         Set-Content -Path (Join-Path $mcpUpdaterDirectory "Validate-McpReleasePublication.ps1") -Value "validation"
+        New-Item -ItemType Directory -Path (Join-Path $PublishDirectory "Host"), (Join-Path $PublishDirectory "RexAdapter") | Out-Null
+        Set-Content -Path (Join-Path $PublishDirectory "Host\Glasswork.Host.exe") -Value "host"
+        foreach ($adapterFile in "block.lua", "bridge.lua", "README.md") {
+            Set-Content -Path (Join-Path $PublishDirectory "RexAdapter\$adapterFile") -Value "adapter"
+        }
         New-ReleasePackage `
             -PublishDirectory $PublishDirectory `
             -OutputDirectory $OutputDirectory
@@ -171,6 +178,124 @@ Describe "Invoke-ReleaseUpdate" {
         (Get-Content (Join-Path $installDirectory "Glasswork.exe") -Raw).Trim() |
             Should -Be "old version"
         $script:RelaunchAttempts | Should -Be 2
+    }
+
+    It "Drains running hosts under the update lock after verification and before replacing any binary" {
+        $installDirectory = Join-Path $TestDrive "install-drain"
+        $packageDirectory = Join-Path $TestDrive "package-drain"
+        $releaseDirectory = Join-Path $TestDrive "release-drain"
+        $runtimeDirectory = Join-Path $TestDrive "runtime-drain"
+        New-Item -ItemType Directory -Path $installDirectory, $packageDirectory | Out-Null
+        Set-Content -Path (Join-Path $installDirectory "Glasswork.exe") -Value "old version"
+        Set-Content -Path (Join-Path $packageDirectory "Glasswork.exe") -Value "new version"
+        $release = New-TestReleasePackage -PublishDirectory $packageDirectory -OutputDirectory $releaseDirectory
+
+        $script:Seen = $null
+        $drainer = {
+            param($installDir, $runtimeDir, $timeoutSec)
+            $script:Seen = [pscustomobject]@{
+                InstallDir = $installDir
+                TimeoutSec = $timeoutSec
+                InstalledStillOld = ((Get-Content (Join-Path $installDir "Glasswork.exe") -Raw).Trim() -eq "old version")
+                LockHeld = (Test-Path (Join-Path $runtimeDir "update.lock"))
+            }
+            [pscustomobject]@{ Drained = $true; Message = "drained" }
+        }
+
+        Invoke-ReleaseUpdate `
+            -AppProcessId 1234 `
+            -InstallExePath (Join-Path $installDirectory "Glasswork.exe") `
+            -Version "1.5.0" `
+            -MutexName "Local\Glasswork.ReleaseUpdateTest.$([guid]::NewGuid())" `
+            -WorkDirectory (Join-Path $TestDrive "drain-work") `
+            -Downloader {
+                param($uri, $destination)
+                Copy-Item $(if ($uri.EndsWith(".sha256")) { $release.ChecksumPath } else { $release.ArchivePath }) $destination
+            } `
+            -ProcessWaiter { return $true } `
+            -Relauncher { } `
+            -ReleasePageOpener { } `
+            -HostDrainer $drainer `
+            -HostDrainTimeoutSec 7 `
+            -RuntimeDirectory $runtimeDirectory `
+            -ShowProgress $false
+
+        $script:Seen.InstallDir | Should -Be $installDirectory
+        $script:Seen.TimeoutSec | Should -Be 7
+        $script:Seen.InstalledStillOld | Should -BeTrue
+        $script:Seen.LockHeld | Should -BeTrue
+        (Get-Content (Join-Path $installDirectory "Glasswork.exe") -Raw).Trim() | Should -Be "new version"
+        Test-Path (Join-Path $runtimeDirectory "update.lock") | Should -BeFalse
+    }
+
+    It "Leaves the install untouched, reports why, and relaunches the old app when a host cannot drain" {
+        $installDirectory = Join-Path $TestDrive "install-drain-timeout"
+        $packageDirectory = Join-Path $TestDrive "package-drain-timeout"
+        $releaseDirectory = Join-Path $TestDrive "release-drain-timeout"
+        $runtimeDirectory = Join-Path $TestDrive "runtime-drain-timeout"
+        New-Item -ItemType Directory -Path $installDirectory, $packageDirectory | Out-Null
+        Set-Content -Path (Join-Path $installDirectory "Glasswork.exe") -Value "old version"
+        Set-Content -Path (Join-Path $packageDirectory "Glasswork.exe") -Value "new version"
+        $release = New-TestReleasePackage -PublishDirectory $packageDirectory -OutputDirectory $releaseDirectory
+        $script:Relaunched = $null
+
+        Invoke-ReleaseUpdate `
+            -AppProcessId 1234 `
+            -InstallExePath (Join-Path $installDirectory "Glasswork.exe") `
+            -Version "1.5.0" `
+            -MutexName "Local\Glasswork.ReleaseUpdateTest.$([guid]::NewGuid())" `
+            -WorkDirectory (Join-Path $TestDrive "drain-timeout-work") `
+            -Downloader {
+                param($uri, $destination)
+                Copy-Item $(if ($uri.EndsWith(".sha256")) { $release.ChecksumPath } else { $release.ArchivePath }) $destination
+            } `
+            -ProcessWaiter { return $true } `
+            -Relauncher { param($exe) $script:Relaunched = $exe } `
+            -ReleasePageOpener { } `
+            -HostDrainer { [pscustomobject]@{ Drained = $false; Message = "Glasswork host 4242 did not drain: 1 accepted write(s) still in flight" } } `
+            -RuntimeDirectory $runtimeDirectory `
+            -ShowProgress $false `
+            -WarningVariable drainWarnings `
+            -WarningAction SilentlyContinue
+
+        (Get-Content (Join-Path $installDirectory "Glasswork.exe") -Raw).Trim() | Should -Be "old version"
+        Test-Path "$installDirectory.update-backup" | Should -BeFalse
+        $script:Relaunched | Should -Be (Join-Path $installDirectory "Glasswork.exe")
+        ($drainWarnings -join " ") | Should -Match "still in flight"
+        Test-Path (Join-Path $runtimeDirectory "update.lock") | Should -BeFalse
+    }
+
+    It "Releases the update lock when the new version cannot be launched and the install is restored" {
+        $installDirectory = Join-Path $TestDrive "install-drain-rollback"
+        $packageDirectory = Join-Path $TestDrive "package-drain-rollback"
+        $releaseDirectory = Join-Path $TestDrive "release-drain-rollback"
+        $runtimeDirectory = Join-Path $TestDrive "runtime-drain-rollback"
+        New-Item -ItemType Directory -Path $installDirectory, $packageDirectory | Out-Null
+        Set-Content -Path (Join-Path $installDirectory "Glasswork.exe") -Value "old version"
+        Set-Content -Path (Join-Path $packageDirectory "Glasswork.exe") -Value "new version"
+        $release = New-TestReleasePackage -PublishDirectory $packageDirectory -OutputDirectory $releaseDirectory
+        $script:Attempts = 0
+
+        Invoke-ReleaseUpdate `
+            -AppProcessId 1234 `
+            -InstallExePath (Join-Path $installDirectory "Glasswork.exe") `
+            -Version "1.5.0" `
+            -MutexName "Local\Glasswork.ReleaseUpdateTest.$([guid]::NewGuid())" `
+            -WorkDirectory (Join-Path $TestDrive "drain-rollback-work") `
+            -Downloader {
+                param($uri, $destination)
+                Copy-Item $(if ($uri.EndsWith(".sha256")) { $release.ChecksumPath } else { $release.ArchivePath }) $destination
+            } `
+            -ProcessWaiter { return $true } `
+            -Relauncher { $script:Attempts++; if ($script:Attempts -eq 1) { throw "cannot launch" } } `
+            -ReleasePageOpener { } `
+            -HostDrainer { [pscustomobject]@{ Drained = $true; Message = "ok" } } `
+            -RuntimeDirectory $runtimeDirectory `
+            -ShowProgress $false `
+            -WarningAction SilentlyContinue
+
+        (Get-Content (Join-Path $installDirectory "Glasswork.exe") -Raw).Trim() | Should -Be "old version"
+        Test-Path (Join-Path $runtimeDirectory "update.lock") | Should -BeFalse
     }
 
     It "Does not relaunch while the original app is still running" {

@@ -68,6 +68,9 @@ public partial class App : Application
     public static ActiveTaskTracker ActiveTask { get; } = new();
     public static SelfWriteCoordinator SelfWrites { get; private set; } = new();
     public static IUiStateService UiState { get; private set; } = null!;
+
+    /// <summary>This app's attachment to the shared local host (ADR 0029); My Day reads go through it.</summary>
+    public static Glasswork.Core.Host.IHostSession? Host { get; private set; }
     public static SavedTaskViewService SavedTaskViews { get; private set; } = null!;
     public static IObsidianLauncher ObsidianLauncher { get; private set; } = null!;
     public static AzCliAdoWorkItemFetcher AdoFetcher { get; } = new();
@@ -455,6 +458,23 @@ public partial class App : Application
         IndexMarkdownWriter = services.IndexMarkdownWriter;
         Watcher = services.Watcher;
         ArtifactsWatcher = services.ArtifactsWatcher;
+        OpenHostSession(services.VaultRoot);
+    }
+
+    // Opening never blocks: the session connects (and starts the host) in the background.
+    private void OpenHostSession(string vaultRoot)
+    {
+        var previous = Host;
+        var endpoint = new Glasswork.Core.Host.HostEndpoint(
+            vaultRoot,
+            _launchOptions.UiStatePath ?? JsonFileUiStateService.DefaultFilePath());
+        var hostExe = Path.Combine(AppContext.BaseDirectory, "Host", "Glasswork.Host.exe");
+        var version = typeof(App).Assembly.GetName().Version?.ToString() ?? "0.0.0";
+        Host = new Glasswork.Core.Host.PipeHostClient(
+                endpoint, new Glasswork.Core.Host.ProcessHostLauncher(hostExe))
+            .Open(new Glasswork.Core.Host.HostClientInfo("native", version));
+        if (previous is not null)
+            _ = previous.DisposeAsync().AsTask();
     }
 
     public static bool TryCaptureResearch(
@@ -568,6 +588,11 @@ public partial class App : Application
             return;
         _isClosing = true;
         _startup.Dispose();
+        if (Host is { } hostSession)
+        {
+            Host = null;
+            _ = hostSession.DisposeAsync().AsTask();
+        }
         _visualCaptureTimer?.Stop();
         if (_mainAppInstance is not null)
             _mainAppInstance.Activated -= OnAppInstanceActivated;

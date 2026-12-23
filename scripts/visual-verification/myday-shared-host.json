@@ -1,0 +1,64 @@
+{
+  "name": "My Day through the shared host",
+  "startUri": "glasswork://myday",
+  "tasks": [
+    {
+      "id": "vv-host-pinned",
+      "title": "Pinned via the shared host",
+      "description": "Read through the local host, then renamed by an external agent without any user input.",
+      "status": "todo",
+      "priority": "high",
+      "myDay": "today"
+    },
+    {
+      "id": "vv-host-due",
+      "title": "Overdue task from the host",
+      "status": "todo",
+      "due": "yesterday"
+    }
+  ],
+  "actions": [
+    {
+      "type": "select",
+      "automationId": "NavMyDay",
+      "timeoutMilliseconds": 10000
+    },
+    {
+      "type": "wait-for",
+      "automationId": "MyDayTodayHeader",
+      "timeoutMilliseconds": 15000
+    },
+    {
+      "type": "wait-for",
+      "name": "Pinned via the shared host",
+      "timeoutMilliseconds": 15000
+    },
+    {
+      "type": "wait-for",
+      "name": "Overdue task from the host",
+      "timeoutMilliseconds": 15000
+    },
+    {
+      "type": "assert-hidden",
+      "automationId": "MyDayError",
+      "timeoutMilliseconds": 3000
+    },
+    {
+      "type": "replace-task-text",
+      "taskId": "vv-host-pinned",
+      "oldValue": "Pinned via the shared host",
+      "value": "Renamed by an agent"
+    },
+    {
+      "type": "wait-for",
+      "name": "Renamed by an agent",
+      "timeoutMilliseconds": 15000
+    }
+  ],
+  "captures": [
+    {
+      "name": "myday-shared-host",
+      "waitMilliseconds": 1200
+    }
+  ]
+}

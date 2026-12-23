@@ -1060,6 +1060,36 @@ public sealed partial class TaskDetailPage : Page
         if (_isLoading) return;
         if (sender is CheckBox cb && cb.DataContext is SubTask sub)
         {
+            // Checking a Subtask is a guarded "complete" through the shared host when it is
+            // attached (ADR 0029): it carries the revision this page was loaded at and the
+            // Subtask's exact identity, never a title-only toggle. Unchecking and the
+            // host-less path keep the existing behavior.
+            if (cb.IsChecked == true && App.Host is { } host)
+            {
+                if (host.State == Glasswork.Core.Host.HostConnectionState.Live)
+                {
+                    _ = CompleteSubtaskViaHostAsync(host, sub);
+                    return;
+                }
+
+                // Never fall back to a direct file write while the host is unreachable, updating
+                // or incompatible: that would bypass the guarded command. Leave the page as it
+                // is so unsaved drafts survive, and say why the check did not take.
+                cb.IsChecked = false;
+                ShowClipboardStatus(
+                    "Subtask not completed",
+                    host.State switch
+                    {
+                        Glasswork.Core.Host.HostConnectionState.Updating =>
+                            "Glasswork is updating. Try again once it has restarted.",
+                        Glasswork.Core.Host.HostConnectionState.Incompatible =>
+                            host.IncompatibleReason ?? "Update or restart Glasswork.",
+                        _ => "The Glasswork host is not connected. Your Subtask was left unchecked; it reconnects automatically.",
+                    },
+                    InfoBarSeverity.Warning);
+                return;
+            }
+
             App.Vault.UpdateSubtaskCheckbox(Task.Id, sub.Text, cb.IsChecked == true);
             // Re-partition Active vs Completed on next frame so the toggled row
             // moves to the right list without requiring navigation.
@@ -1069,6 +1099,70 @@ public sealed partial class TaskDetailPage : Page
                 if (refreshed is not null) ApplyTask(refreshed);
             });
         }
+    }
+
+    private async System.Threading.Tasks.Task CompleteSubtaskViaHostAsync(Glasswork.Core.Host.IHostSession host, SubTask sub)
+    {
+        var taskId = Task.Id;
+        var target = new Glasswork.Core.Host.SubtaskTarget(
+            Task.Subtasks.IndexOf(sub),
+            sub.Text,
+            Task.Subtasks.Count(s => s.Text == sub.Text),
+            sub.Status ?? string.Empty,
+            sub.IsCompleted);
+        var command = new Glasswork.Core.Host.CompleteSubtaskCommand(
+            $"native-{Guid.NewGuid():N}", taskId, Task.ResourceRevision ?? string.Empty, target);
+
+        string? problem = null;
+        var watch = new Glasswork.Core.Host.CommandOutcomeWatch(host, command.CommandId);
+        var keepWatching = false;
+        try
+        {
+            var outcome = await host.CompleteSubtaskAsync(command, default);
+            if (outcome.Status is not (Glasswork.Core.Host.CommandStatus.Committed or Glasswork.Core.Host.CommandStatus.AlreadyDone))
+                problem = outcome.Message ?? "The Subtask was not completed. The Task changed; review it and try again.";
+        }
+        catch (Glasswork.Core.Host.HostUnavailableException ex) when (ex.OutcomeUnknown)
+        {
+            // The host may have committed this; only its reconciled outcome says either way.
+            keepWatching = true;
+            ShowClipboardStatus(
+                "Checking Subtask completion…",
+                "Glasswork lost the connection while completing this Subtask. Checking whether it was applied.",
+                InfoBarSeverity.Informational);
+            watch.WhenSettled(settled => DispatcherQueue.TryEnqueue(() =>
+            {
+                if (settled.Status is not (Glasswork.Core.Host.CommandStatus.Committed or Glasswork.Core.Host.CommandStatus.AlreadyDone))
+                {
+                    ShowClipboardStatus(
+                        "Subtask not completed",
+                        settled.Message ?? "The Subtask was not completed. The Task changed; review it and try again.",
+                        InfoBarSeverity.Warning);
+                }
+                else
+                {
+                    ShowClipboardStatus("Subtask completed", "Glasswork confirmed the completion.", InfoBarSeverity.Success);
+                }
+
+                var settledTask = App.Vault.Load(taskId);
+                if (settledTask is not null && Task.Id == taskId) ApplyTask(settledTask);
+            }));
+            return;
+        }
+        catch (Exception ex) when (ex is Glasswork.Core.Host.HostUnavailableException or OperationCanceledException)
+        {
+            problem = $"The Subtask was not completed: {ex.Message}";
+        }
+        finally
+        {
+            if (!keepWatching) watch.Dispose();
+        }
+
+        if (problem is not null)
+            ShowClipboardStatus("Subtask not completed", problem, InfoBarSeverity.Warning);
+
+        var refreshed = App.Vault.Load(taskId);
+        if (refreshed is not null && Task.Id == taskId) ApplyTask(refreshed);
     }
 
     private void AddSubtaskBox_KeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)

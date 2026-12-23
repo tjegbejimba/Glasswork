@@ -53,6 +53,24 @@ public class VisualVerificationScenarioTests
     }
 
     [TestMethod]
+    public void FromJson_LoadsHoldUpdateLock()
+    {
+        const string json = """
+        {
+          "name": "updating",
+          "holdUpdateLock": true,
+          "captures": [
+            { "name": "updating" }
+          ]
+        }
+        """;
+
+        Assert.IsTrue(VisualVerificationScenario.FromJson(json).HoldUpdateLock);
+        Assert.IsFalse(VisualVerificationScenario.FromJson(
+            """{ "name": "n", "captures": [ { "name": "c" } ] }""").HoldUpdateLock);
+    }
+
+    [TestMethod]
     public void FromJson_LoadsPlannerProfileHiddenStartAndRecoveryActions()
     {
         const string json = """
